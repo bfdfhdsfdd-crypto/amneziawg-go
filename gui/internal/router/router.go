@@ -81,28 +81,39 @@ type Router struct {
 // It discovers the physical uplink, opens the raw direct socket, and installs
 // WFP stack-reply suppression. Call ApplyRoutes after device.NewDevice/Up.
 func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []netip.Addr, pol Policy, logf ...func(level, msg string)) (*Router, error) {
+	diag.Trace("router", "New: start")
 	phys, gw, err := iphlp.DefaultRoute()
 	if err != nil {
+		diag.Trace("router", "New: DefaultRoute failed: "+err.Error())
 		return nil, fmt.Errorf("discover physical default route: %w", err)
 	}
+	diag.Trace("router", fmt.Sprintf("New: DefaultRoute=%s gw=%s", phys.IPv4, gw))
 	if !phys.IPv4.IsValid() {
 		return nil, fmt.Errorf("physical adapter has no IPv4 address")
 	}
 	raw, err := rawsock.Open(phys.IPv4)
 	if err != nil {
+		diag.Trace("router", "New: rawsock.Open failed: "+err.Error())
 		return nil, err
 	}
+	diag.Trace("router", "New: rawsock.Open ok")
 	// WFP only suppresses stack-generated RST / ICMP unreachable for NAT ports.
-	// Failure here is non-fatal: direct routing still works, but some TCP flows
-	// may receive a RST from the local stack.
-	guard, err := wfp.Install(NATPortStart, NATPortEnd)
-	if err != nil {
-		diag.Trace("wfp", err.Error())
-		if len(logf) > 0 && logf[0] != nil {
-			logf[0]("warn", "WFP 规则安装失败（直连仍可用，部分 TCP 连接可能收到 RST）: "+err.Error())
+	// Disabled by default until verified stable; enable with AWG_ENABLE_WFP=1.
+	var guard *wfp.Guard
+	if os.Getenv("AWG_ENABLE_WFP") == "1" {
+		diag.Trace("wfp", "New: Install start")
+		guard, err = wfp.Install(NATPortStart, NATPortEnd)
+		if err != nil {
+			diag.Trace("wfp", "New: Install failed: "+err.Error())
+			if len(logf) > 0 && logf[0] != nil {
+				logf[0]("warn", "WFP 规则安装失败（直连仍可用，部分 TCP 连接可能收到 RST）: "+err.Error())
+			}
+			guard = nil
+		} else {
+			diag.Trace("wfp", "New: Install ok")
 		}
-		guard = nil
 	}
+	diag.Trace("router", "New: refreshOwners start")
 	r := &Router{
 		inner:      inner,
 		tunIP:      tunIP,
@@ -126,6 +137,7 @@ func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []neti
 	r.wg.Add(2)
 	go r.ownerLoop()
 	go r.recvLoop()
+	diag.Trace("router", "New: ok")
 	return r, nil
 }
 
