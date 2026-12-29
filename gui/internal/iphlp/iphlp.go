@@ -202,11 +202,15 @@ func addrToSockaddr(ip netip.Addr) windows.RawSockaddrInet {
 	return ret
 }
 
+// addrToSockaddrInet6 builds a SOCKADDR_INET union. Note that SOCKADDR_IN
+// (IPv4) stores sin_addr at offset 4, while SOCKADDR_IN6 stores sin6_addr at
+// offset 8. RawSockaddrInet6 mirrors SOCKADDR_IN6, so for IPv4 the address
+// must be written over the Flowinfo field (offset 4), not Addr.
 func addrToSockaddrInet6(ip netip.Addr) windows.RawSockaddrInet6 {
 	var ret windows.RawSockaddrInet6
 	if ip.Is4() {
 		ret.Family = afInet
-		(*(*[4]byte)(unsafe.Pointer(&ret.Addr[0]))) = ip.As4()
+		*(*[4]byte)(unsafe.Pointer(&ret.Flowinfo)) = ip.As4()
 	} else {
 		ret.Family = afInet6
 		ret.Addr = ip.As16()

@@ -3,7 +3,9 @@
 package iphlp
 
 import (
+	"net/netip"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -49,5 +51,25 @@ func TestInitUnicastRowDefaults(t *testing.T) {
 	}
 	if row.ValidLifetime != 0xffffffff || row.PreferredLifetime != 0xffffffff {
 		t.Fatalf("lifetimes = (%d, %d); want infinite", row.ValidLifetime, row.PreferredLifetime)
+	}
+}
+
+func TestAddrToSockaddrInet6IPv4Layout(t *testing.T) {
+	ip := netip.MustParseAddr("192.168.177.2")
+	sa := addrToSockaddrInet6(ip)
+	// Interpret the union as SOCKADDR_IN (sin_addr at offset 4).
+	v4 := (*windows.RawSockaddrInet4)(unsafe.Pointer(&sa))
+	if v4.Family != windows.AF_INET {
+		t.Fatalf("family = %d; want AF_INET", v4.Family)
+	}
+	want := ip.As4()
+	if v4.Addr != want {
+		t.Fatalf("sin_addr = %v; want %v", v4.Addr, want)
+	}
+	// IPv6 path still writes Addr (offset 8).
+	ip6 := netip.MustParseAddr("fd00::1")
+	sa6 := addrToSockaddrInet6(ip6)
+	if sa6.Family != windows.AF_INET6 || sa6.Addr != ip6.As16() {
+		t.Fatalf("ipv6 sockaddr mismatch: family=%d addr=%v", sa6.Family, sa6.Addr)
 	}
 }
