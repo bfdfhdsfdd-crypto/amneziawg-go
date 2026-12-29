@@ -94,6 +94,21 @@ func TestInterfaceMetricsAndBestDefaultRoute(t *testing.T) {
 		t.Fatal("BestDefaultRoute returned iface 0")
 	}
 	t.Logf("best default route iface=%d effective metric=%d", idx, eff)
+	dst := netip.MustParseAddr("8.8.8.8")
+	if bridx, luid, nh, err := BestRoute(dst); err != nil {
+		t.Fatalf("BestRoute(%s): %v", dst, err)
+	} else {
+		t.Logf("BestRoute(%s) iface=%d luid=0x%x nexthop=%s", dst, bridx, luid, nh)
+		if bridx == 0 {
+			t.Fatal("BestRoute returned iface 0")
+		}
+	}
+	if info, err := GetInterfaceInfo(all[0].LUID, all[0].Index); err != nil {
+		t.Fatalf("GetInterfaceInfo: %v", err)
+	} else {
+		t.Logf("iface=%d metric=%d disableDefaultRoutes=%v connected=%v mtu=%d",
+			all[0].Index, info.Metric, info.DisableDefaultRoutes, info.Connected, info.NlMtu)
+	}
 }
 
 func TestSetInterfaceMetricLoopback(t *testing.T) {

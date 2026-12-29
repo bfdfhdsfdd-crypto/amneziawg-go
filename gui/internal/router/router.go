@@ -22,8 +22,8 @@ import (
 const (
 	NATPortStart        = 45000
 	NATPortEnd          = 45999
-	TunnelMetric        = 1
-	EndpointRouteMetric = 1
+	TunnelMetric        = 0
+	EndpointRouteMetric = 0
 	natTimeout          = 90 * time.Second
 	maxDecisions        = 40
 )
@@ -100,6 +100,8 @@ type Router struct {
 	vpnPackets, vpnBytes       atomic.Uint64
 	directPackets, directBytes atomic.Uint64
 	dropped                    atomic.Uint64
+	ingressPackets             atomic.Uint64
+	tracedPackets              atomic.Uint64
 
 	decMu     sync.Mutex
 	decisions []Decision
@@ -208,8 +210,40 @@ func (r *Router) ApplyRoutes() error {
 			return fmt.Errorf("add endpoint route %s: %w", ep, err)
 		}
 	}
+	r.traceRouteState("ApplyRoutes")
 	diag.Trace("router", "ApplyRoutes: ok")
 	return nil
+}
+
+// traceRouteState logs the effective interface parameters and Windows' own
+// route lookup for a few public destinations, so routing failures are visible
+// in gui.log.
+func (r *Router) traceRouteState(tag string) {
+	if ti, err := iphlp.GetInterfaceInfo(r.ifaceLUID, r.ifaceIndex); err == nil {
+		diag.Trace("router", fmt.Sprintf("%s: tun iface=%d metric=%d auto=%v disableDefaultRoutes=%v connected=%v mtu=%d",
+			tag, r.ifaceIndex, ti.Metric, ti.UseAutomaticMetric, ti.DisableDefaultRoutes, ti.Connected, ti.NlMtu))
+	} else {
+		diag.Trace("router", tag+": GetInterfaceInfo(tun) failed: "+err.Error())
+	}
+	if pi, err := iphlp.GetInterfaceInfo(r.physical.LUID, r.physical.Index); err == nil {
+		diag.Trace("router", fmt.Sprintf("%s: phys iface=%d metric=%d disableDefaultRoutes=%v connected=%v",
+			tag, r.physical.Index, pi.Metric, pi.DisableDefaultRoutes, pi.Connected))
+	}
+	if idx, eff, err := iphlp.BestDefaultRoute(); err == nil {
+		diag.Trace("router", fmt.Sprintf("%s: BestDefaultRoute iface=%d eff=%d (tun=%d ok=%v)",
+			tag, idx, eff, r.ifaceIndex, idx == r.ifaceIndex))
+	} else {
+		diag.Trace("router", tag+": BestDefaultRoute failed: "+err.Error())
+	}
+	for _, s := range []string{"8.8.8.8", "1.1.1.1", "104.251.236.113"} {
+		dst := netip.MustParseAddr(s)
+		if idx, luid, nh, err := iphlp.BestRoute(dst); err == nil {
+			diag.Trace("router", fmt.Sprintf("%s: BestRoute(%s) -> iface=%d luid=0x%x nexthop=%s tun=%v",
+				tag, s, idx, luid, nh, idx == r.ifaceIndex))
+		} else {
+			diag.Trace("router", tag+": BestRoute("+s+") failed: "+err.Error())
+		}
+	}
 }
 
 // ClearRoutes reverts routes added by ApplyRoutes.
@@ -390,9 +424,15 @@ func (r *Router) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			r.vpnBytes.Add(uint64(len(pkt)))
 			return 1, nil
 		}
+		r.ingressPackets.Add(1)
 		proc := r.ownerOf(flow)
 		pol := *r.policy.Load()
-		if pol.Decide(flow.Dst, proc, r.endpoints[flow.Dst]) {
+		vpn := pol.Decide(flow.Dst, proc, r.endpoints[flow.Dst])
+		if n := r.tracedPackets.Add(1); n <= 40 {
+			diag.Trace("router", fmt.Sprintf("Read pkt#%d src=%s dst=%s proto=%s proc=%q country=%s vpn=%v len=%d",
+				n, flow.Src, flow.Dst, protoLabel(flow.Proto), proc, geoip.Lookup(flow.Dst), vpn, len(pkt)))
+		}
+		if vpn {
 			r.recordDecision(flow, proc, true, len(pkt))
 			r.vpnPackets.Add(1)
 			r.vpnBytes.Add(uint64(len(pkt)))
@@ -404,6 +444,9 @@ func (r *Router) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			r.directBytes.Add(uint64(len(pkt)))
 		} else {
 			r.dropped.Add(1)
+			if n := r.dropped.Load(); n <= 10 {
+				diag.Trace("router", "Read: sendDirect failed: "+err.Error())
+			}
 		}
 	}
 }

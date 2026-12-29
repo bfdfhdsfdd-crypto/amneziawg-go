@@ -36,6 +36,7 @@ var (
 	iphlpapi                   = windows.NewLazySystemDLL("iphlpapi.dll")
 	procLuidToIndex            = iphlpapi.NewProc("ConvertInterfaceLuidToIndex")
 	procIndexToLuid            = iphlpapi.NewProc("ConvertInterfaceIndexToLuid")
+	procGetBestRoute2          = iphlpapi.NewProc("GetBestRoute2")
 	procSetIpInterfaceEntry    = iphlpapi.NewProc("SetIpInterfaceEntry")
 	procCreateIpForwardEntry2  = iphlpapi.NewProc("CreateIpForwardEntry2")
 	procDeleteIpForwardEntry2  = iphlpapi.NewProc("DeleteIpForwardEntry2")
@@ -408,10 +409,40 @@ func InterfaceMetric(luid uint64, ifaceIndex uint32) (uint32, error) {
 	return row.Metric, nil
 }
 
+// InterfaceInfo is a snapshot of IPv4 interface parameters relevant to routing.
+type InterfaceInfo struct {
+	Metric               uint32
+	DisableDefaultRoutes bool
+	Connected            bool
+	SitePrefixLength     uint32
+	UseAutomaticMetric   bool
+	NlMtu                uint32
+}
+
+// GetInterfaceInfo returns the IPv4 interface row for the given interface.
+func GetInterfaceInfo(luid uint64, ifaceIndex uint32) (InterfaceInfo, error) {
+	var row windows.MibIpInterfaceRow
+	row.Family = afInet
+	row.InterfaceLuid = resolveLUID(luid, ifaceIndex)
+	row.InterfaceIndex = ifaceIndex
+	if err := windows.GetIpInterfaceEntry(&row); err != nil {
+		return InterfaceInfo{}, fmt.Errorf("GetIpInterfaceEntry(iface=%d) = %w", ifaceIndex, err)
+	}
+	return InterfaceInfo{
+		Metric:               row.Metric,
+		DisableDefaultRoutes: row.DisableDefaultRoutes != 0,
+		Connected:            row.Connected != 0,
+		SitePrefixLength:     row.SitePrefixLength,
+		UseAutomaticMetric:   row.UseAutomaticMetric != 0,
+		NlMtu:                row.NlMtu,
+	}, nil
+}
+
 // SetInterfaceMetric disables automatic metrics and pins the IPv4 interface metric.
 // Windows ranks routes by (route metric + interface metric), so the WinTun
 // adapter must own a lower metric than the physical uplink for its default
-// route to win.
+// route to win. It also clears DisableDefaultRoutes (IgnoreDefaultRoutes) so
+// Windows actually consults the default route on this interface.
 func SetInterfaceMetric(luid uint64, ifaceIndex uint32, metric uint32) error {
 	var row windows.MibIpInterfaceRow
 	row.Family = afInet
@@ -422,17 +453,37 @@ func SetInterfaceMetric(luid uint64, ifaceIndex uint32, metric uint32) error {
 	}
 	row.UseAutomaticMetric = 0
 	row.Metric = metric
-	// For IPv4, SitePrefixLength must be 0; GetIpInterfaceEntry may return a
-	// non-zero value, which makes SetIpInterfaceEntry fail with
-	// ERROR_INVALID_PARAMETER.
-	if row.Family == afInet {
-		row.SitePrefixLength = 0
-	}
+	row.DisableDefaultRoutes = 0
+	row.SitePrefixLength = 0
+	row.RouterDiscoveryBehavior = 0 // disabled
+	row.DadTransmits = 0
+	row.ManagedAddressConfigurationSupported = 0
+	row.OtherStatefulConfigurationSupported = 0
 	r, _, _ := procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
 	if r != 0 {
 		return fmt.Errorf("SetIpInterfaceEntry(iface=%d, metric=%d) = %w", ifaceIndex, metric, syscall.Errno(r))
 	}
 	return nil
+}
+
+// BestRoute asks the Windows routing engine which interface it would use for
+// dst and what next hop it picked.
+func BestRoute(dst netip.Addr) (ifaceIndex uint32, luid uint64, nextHop netip.Addr, err error) {
+	dstSA := addrToSockaddrInet6(dst)
+	var row windows.MibIpForwardRow2
+	var srcSA windows.RawSockaddrInet
+	r, _, _ := procGetBestRoute2.Call(
+		0, 0, 0,
+		uintptr(unsafe.Pointer(&dstSA)),
+		0,
+		uintptr(unsafe.Pointer(&row)),
+		uintptr(unsafe.Pointer(&srcSA)),
+	)
+	if r != 0 {
+		return 0, 0, netip.Addr{}, fmt.Errorf("GetBestRoute2(%s) = %w", dst, syscall.Errno(r))
+	}
+	nh, _ := sockaddrToAddr(row.NextHop)
+	return row.InterfaceIndex, row.InterfaceLuid, nh, nil
 }
 
 // BestDefaultRoute returns the interface index owning the winning IPv4 default
