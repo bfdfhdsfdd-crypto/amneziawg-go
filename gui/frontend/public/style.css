@@ -257,3 +257,22 @@ nav { display: flex; flex-direction: column; gap: 4px; }
   padding: 10px 16px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.4);
 }
 .toast.err { background: #3b1f24; border-color: var(--danger); color: #fecaca; }
+
+/* Overview: keep everything inside one viewport, presets in a single row */
+.content-overview { display: flex; flex-direction: column; overflow: hidden; padding: 14px 24px 14px; }
+.content-overview .section-head { margin: 12px 0 8px; flex-shrink: 0; }
+.content-overview .section-head:first-child { margin-top: 0; }
+.content-overview .section-title { margin: 12px 0 8px; }
+.content-overview .preset-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; flex-shrink: 0; }
+.content-overview .preset { padding: 7px 10px; min-width: 0; }
+.content-overview .preset-top { margin-bottom: 2px; gap: 4px; }
+.content-overview .preset-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.content-overview .preset-badge { font-size: 9px; padding: 1px 5px; }
+.content-overview .preset-desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 10px; }
+.content-overview .status-panel { margin-bottom: 0; padding: 11px 14px; flex-shrink: 0; }
+.content-overview .status-foot { margin-top: 9px; padding-top: 8px; }
+.content-overview .error-banner { flex-shrink: 0; margin-bottom: 8px; }
+.content-overview .overview-grow { flex: 1 1 0; min-height: 44px; margin-bottom: 0; display: flex; flex-direction: column; overflow: hidden; padding: 4px 12px; }
+.content-overview .decision-list { max-height: none; flex: 1; overflow-y: auto; }
+.content-overview .logbox-overview { flex: 0 1 140px; min-height: 64px; height: 140px; max-height: 140px; }
+.ok-text { color: var(--accent2); }

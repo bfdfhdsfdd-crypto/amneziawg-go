@@ -17,7 +17,7 @@ const emptyStatus: Status = {
   uptime: 0, lastError: '',
   interfaceIndex: 0, interfaceMetric: 0, physicalName: '', physicalIP: '', physicalGateway: '',
   physicalMetric: 0, defaultRouteOK: false, defaultRouteEffective: 0,
-  handshakeSec: 0, handshakeAge: -1, rxBytes: 0, txBytes: 0, decisions: [],
+  handshakeSec: 0, handshakeAge: -1, latencyMs: -1, rxBytes: 0, txBytes: 0, decisions: [],
 }
 
 function sameStrList(a: string[] | undefined | null, b: string[] | undefined | null, lower = false): boolean {
@@ -400,7 +400,7 @@ export default function App() {
             </div>
           </header>
 
-          <div className="content">
+          <div className={`content ${tab === 'overview' ? 'content-overview' : ''}`}>
             {tab === 'overview' && (
               <>
                 <div className="section-head">
@@ -415,6 +415,7 @@ export default function App() {
                         key={p.id}
                         className={`preset ${active ? 'active' : ''}`}
                         aria-pressed={active}
+                        title={`${p.name} — ${p.description}`}
                         onClick={() => run(async () => {
                           const next = await Svc.ApplyPreset(p.id)
                           setPolicy(next)
@@ -452,6 +453,7 @@ export default function App() {
                     <div className="status-mini">
                       <div><span>下行</span><strong>{fmtSpeed(rate.rx)}</strong></div>
                       <div><span>上行</span><strong>{fmtSpeed(rate.tx)}</strong></div>
+                      <div><span>延迟</span><strong className={status.connected && status.latencyMs >= 0 ? 'ok-text' : ''}>{!status.connected ? '—' : status.latencyMs < 0 ? '超时' : `${status.latencyMs} ms`}</strong></div>
                       <div><span>握手</span><strong>{!status.connected ? '—' : status.handshakeAge < 0 ? '等待中' : status.handshakeAge <= 3 ? '刚刚' : `${status.handshakeAge}s 前`}</strong></div>
                       <div><span>路由</span><strong className={status.connected && !status.defaultRouteOK ? 'warn-text' : ''}>{!status.connected ? '—' : status.defaultRouteOK ? '已接管' : '未接管'}</strong></div>
                     </div>
@@ -464,8 +466,11 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="section-title">最近分流决策</div>
-                <div className="panel decision-panel">
+                <div className="section-head">
+                  <span className="section-title">最近分流决策</span>
+                  <span className="muted" style={{ fontSize: 11 }}>最新 12 条</span>
+                </div>
+                <div className="panel decision-panel overview-grow">
                   {(status.decisions ?? []).length === 0 && (
                     <div className="muted">暂无分流记录。访问网页或运行联网程序后，这里会显示目标 IP、进程、国家与走向。</div>
                   )}

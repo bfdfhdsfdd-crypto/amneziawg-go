@@ -3,13 +3,16 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -19,6 +22,7 @@ import (
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/diag"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/geoip"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/iphlp"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/latency"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/router"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/tunnel"
 )
@@ -46,6 +50,7 @@ type Status struct {
 	DefaultRouteEffective uint32            `json:"defaultRouteEffective"`
 	HandshakeSec          int64             `json:"handshakeSec"`
 	HandshakeAge          int64             `json:"handshakeAge"`
+	LatencyMs             int               `json:"latencyMs"`
 	RxBytes               uint64            `json:"rxBytes"`
 	TxBytes               uint64            `json:"txBytes"`
 	Decisions             []router.Decision `json:"decisions"`
@@ -96,6 +101,8 @@ type AppService struct {
 	logs      []LogEntry
 	started   time.Time
 	lastError string
+	latStop   chan struct{}
+	latencyMs atomic.Int64
 }
 
 var presets = []PresetInfo{
@@ -176,6 +183,60 @@ func (s *AppService) emitStatus() {
 		return
 	}
 	s.app.Event.Emit("status", s.Status())
+}
+
+// startLatencyMonitor periodically measures RTT to the active peer endpoint.
+func (s *AppService) startLatencyMonitor(cfg *tunnel.Config) {
+	s.mu.Lock()
+	if s.latStop != nil {
+		close(s.latStop)
+		s.latStop = nil
+	}
+	s.latencyMs.Store(-1)
+	var ip netip.Addr
+	var port uint16
+	if cfg != nil {
+		eps, ips, err := cfg.ResolveEndpoints()
+		if err == nil && len(ips) > 0 {
+			ip = ips[0]
+			if len(eps) > 0 {
+				if host, ps, e := net.SplitHostPort(eps[0]); e == nil && host != "" {
+					if v, e2 := strconv.Atoi(ps); e2 == nil && v > 0 && v < 65536 {
+						port = uint16(v)
+					}
+				}
+			}
+		}
+	}
+	stop := make(chan struct{})
+	s.latStop = stop
+	s.mu.Unlock()
+	if !ip.IsValid() {
+		return
+	}
+	go func() {
+		defer diag.Guard("latency")
+		for {
+			ms := latency.Measure(ip, port)
+			s.latencyMs.Store(int64(ms))
+			s.emitStatus()
+			select {
+			case <-stop:
+				return
+			case <-time.After(4 * time.Second):
+			}
+		}
+	}()
+}
+
+func (s *AppService) stopLatencyMonitor() {
+	s.mu.Lock()
+	if s.latStop != nil {
+		close(s.latStop)
+		s.latStop = nil
+	}
+	s.mu.Unlock()
+	s.latencyMs.Store(-1)
 }
 
 func (s *AppService) saveSettings() error {
@@ -335,6 +396,9 @@ func (s *AppService) Status() Status {
 			st.HandshakeAge = -1
 		}
 		st.Decisions = s.session.Router.RecentDecisions()
+		st.LatencyMs = int(s.latencyMs.Load())
+	} else {
+		st.LatencyMs = -1
 	}
 	return st
 }
@@ -454,6 +518,7 @@ func (s *AppService) activateProfile(name string, cfg *tunnel.Config) (err error
 	s.mu.Unlock()
 
 	if sess != nil {
+		s.stopLatencyMonitor()
 		sess.Stop()
 		s.mu.Lock()
 		s.session = nil
@@ -481,6 +546,7 @@ func (s *AppService) activateProfile(name string, cfg *tunnel.Config) (err error
 		s.started = time.Now()
 		s.lastError = ""
 		s.mu.Unlock()
+		s.startLatencyMonitor(cfg)
 		s.log("info", "已切换到配置: "+name+"（隧道已重连）")
 	} else {
 		s.mu.Lock()
@@ -758,6 +824,7 @@ func (s *AppService) Connect() (err error) {
 	s.started = time.Now()
 	s.lastError = ""
 	s.mu.Unlock()
+	s.startLatencyMonitor(cfg)
 	s.emitStatus()
 	return nil
 }
@@ -776,6 +843,7 @@ func (s *AppService) Disconnect() error {
 	s.session = nil
 	s.mu.Unlock()
 	if sess != nil {
+		s.stopLatencyMonitor()
 		s.log("info", "正在断开隧道并清理路由...")
 		sess.Stop()
 		s.log("info", "隧道已断开，路由已还原")
