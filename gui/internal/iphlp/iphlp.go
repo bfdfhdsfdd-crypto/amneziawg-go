@@ -29,6 +29,8 @@ const (
 
 var (
 	iphlpapi                   = windows.NewLazySystemDLL("iphlpapi.dll")
+	procLuidToIndex            = iphlpapi.NewProc("ConvertInterfaceLuidToIndex")
+	procIndexToLuid            = iphlpapi.NewProc("ConvertInterfaceIndexToLuid")
 	procCreateIpForwardEntry2  = iphlpapi.NewProc("CreateIpForwardEntry2")
 	procDeleteIpForwardEntry2  = iphlpapi.NewProc("DeleteIpForwardEntry2")
 	procCreateUnicastIPAddress = iphlpapi.NewProc("CreateUnicastIpAddressEntry")
@@ -95,6 +97,79 @@ func Adapters() ([]Adapter, error) {
 	return out, nil
 }
 
+// AllAdapters enumerates all interfaces (including ones without IPv4, such as
+// a freshly created WinTun adapter before ApplyRoutes assigns an address).
+func AllAdapters() ([]Adapter, error) {
+	var size uint32
+	flags := uint32(GAA_FLAG_INCLUDE_GATEWAYS)
+	err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, nil, &size)
+	if err != nil && err != windows.ERROR_BUFFER_OVERFLOW {
+		return nil, err
+	}
+	buf := make([]byte, size+1024)
+	addr := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+	if err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, addr, &size); err != nil {
+		return nil, err
+	}
+	var out []Adapter
+	for cur := addr; cur != nil; cur = cur.Next {
+		a := Adapter{
+			Index:        cur.IfIndex,
+			LUID:         cur.Luid,
+			Name:         windows.BytePtrToString(cur.AdapterName),
+			FriendlyName: windows.UTF16PtrToString(cur.FriendlyName),
+			MTU:          cur.Mtu,
+			IfType:       cur.IfType,
+		}
+		for u := cur.FirstUnicastAddress; u != nil; u = u.Next {
+			if ip, ok := netip.AddrFromSlice(u.Address.IP()); ok && ip.Is4() {
+				a.IPv4 = ip
+				break
+			}
+		}
+		for g := cur.FirstGatewayAddress; g != nil; g = g.Next {
+			if ip, ok := netip.AddrFromSlice(g.Address.IP()); ok && ip.Is4() {
+				a.Gateway = ip
+				break
+			}
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// IndexFromLUID resolves an interface index directly from its LUID via IP Helper API.
+func IndexFromLUID(luid uint64) (uint32, error) {
+	if luid == 0 {
+		return 0, fmt.Errorf("invalid zero LUID")
+	}
+	var index uint32
+	r, _, _ := procLuidToIndex.Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&index)))
+	if r == 0 && index != 0 {
+		return index, nil
+	}
+	// Fallback to enumerating all adapters (no IPv4 requirement).
+	adapters, err := AllAdapters()
+	if err == nil {
+		for _, a := range adapters {
+			if a.LUID == luid && a.Index != 0 {
+				return a.Index, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("ConvertInterfaceLuidToIndex(LUID=0x%x) failed: %w", luid, syscall.Errno(r))
+}
+
+// LUIDFromIndex resolves an interface LUID from its interface index (best effort).
+func LUIDFromIndex(index uint32) uint64 {
+	var luid uint64
+	r, _, _ := procIndexToLuid.Call(uintptr(index), uintptr(unsafe.Pointer(&luid)))
+	if r == 0 {
+		return luid
+	}
+	return 0
+}
+
 func sockaddrToAddr(sa windows.RawSockaddrInet) (netip.Addr, bool) {
 	switch sa.Family {
 	case afInet:
@@ -140,7 +215,21 @@ func DefaultRoute() (Adapter, netip.Addr, error) {
 		return Adapter{}, netip.Addr{}, err
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
-	var best *windows.MibIpForwardRow2
+	// Map LUIDs to adapter metadata so we can exclude tunnel interfaces.
+	byLUID := map[uint64]Adapter{}
+	byIndex := map[uint32]Adapter{}
+	if all, err := AllAdapters(); err == nil {
+		for _, a := range all {
+			byLUID[a.LUID] = a
+			byIndex[a.Index] = a
+		}
+	}
+	type cand struct {
+		row  *windows.MibIpForwardRow2
+		gw   netip.Addr
+		phys bool
+	}
+	var cands []cand
 	for i := range table.Rows() {
 		row := &table.Rows()[i]
 		if row.DestinationPrefix.PrefixLength != 0 {
@@ -150,43 +239,65 @@ func DefaultRoute() (Adapter, netip.Addr, error) {
 		if !ok || !prefixIP.IsUnspecified() {
 			continue
 		}
-		if best == nil || row.Metric < best.Metric {
-			best = row
+		gw, _ := sockaddrToAddr(row.NextHop)
+		a, known := byLUID[row.InterfaceLuid]
+		if !known {
+			a = byIndex[row.InterfaceIndex]
 		}
+		isTunnel := a.IfType == IF_TYPE_WINTUN || (known && a.IsTunnel())
+		// Only treat as physical default route if it is not a tunnel interface
+		// and has a real next-hop gateway (or belongs to a known physical adapter).
+		if isTunnel {
+			continue
+		}
+		phys := gw.IsValid() && !gw.IsUnspecified()
+		cands = append(cands, cand{row: row, gw: gw, phys: phys})
 	}
-	if best == nil {
+	if len(cands) == 0 {
 		return Adapter{}, netip.Addr{}, fmt.Errorf("no IPv4 default route found")
 	}
-	adapters, err := Adapters()
-	if err != nil {
-		return Adapter{}, netip.Addr{}, err
-	}
-	for _, a := range adapters {
-		if a.LUID == best.InterfaceLuid || a.Index == best.InterfaceIndex {
-			gw, _ := sockaddrToAddr(best.NextHop)
-			return a, gw, nil
+	// Prefer candidates with a concrete gateway, then lowest route metric.
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if c.phys != best.phys {
+			if c.phys {
+				best = c
+			}
+			continue
+		}
+		if c.row.Metric < best.row.Metric {
+			best = c
 		}
 	}
-	return Adapter{}, netip.Addr{}, fmt.Errorf("default route interface not found")
+	idx := best.row.InterfaceIndex
+	if a, ok := byLUID[best.row.InterfaceLuid]; ok {
+		if a.IPv4.IsValid() {
+			return a, best.gw, nil
+		}
+	}
+	if a, ok := byIndex[idx]; ok && a.IPv4.IsValid() {
+		return a, best.gw, nil
+	}
+	// Fallback: find adapter with IPv4 on this index.
+	if adapters, err := Adapters(); err == nil {
+		for _, a := range adapters {
+			if a.Index == idx || (best.row.InterfaceLuid != 0 && a.LUID == best.row.InterfaceLuid) {
+				return a, best.gw, nil
+			}
+		}
+	}
+	return Adapter{}, netip.Addr{}, fmt.Errorf("default route interface (%d) has no IPv4 address", idx)
 }
 
 func makeForwardRow(ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) (windows.MibIpForwardRow2, error) {
 	row := windows.MibIpForwardRow2{
 		InterfaceIndex:    ifaceIndex,
+		InterfaceLuid:     LUIDFromIndex(ifaceIndex),
 		DestinationPrefix: windows.IpAddressPrefix{Prefix: addrToSockaddr(dest.Masked().Addr()), PrefixLength: uint8(dest.Bits())},
 		NextHop:           addrToSockaddr(gateway),
 		Metric:            metric,
 		Protocol:          windows.MIB_IPPROTO_NT_STATIC,
 		Origin:            windows.NlroManual,
-	}
-	adapters, err := Adapters()
-	if err == nil {
-		for _, a := range adapters {
-			if a.Index == ifaceIndex {
-				row.InterfaceLuid = a.LUID
-				break
-			}
-		}
 	}
 	return row, nil
 }
@@ -222,20 +333,12 @@ func AddIPAddress(ifaceIndex uint32, prefix netip.Prefix) error {
 	var row windows.MibUnicastIpAddressRow
 	row.Address = addrToSockaddrInet6(prefix.Addr())
 	row.InterfaceIndex = ifaceIndex
+	row.InterfaceLuid = LUIDFromIndex(ifaceIndex)
 	row.OnLinkPrefixLength = uint8(prefix.Bits())
 	row.ValidLifetime = 0xffffffff
 	row.PreferredLifetime = 0xffffffff
-	adapters, err := Adapters()
-	if err == nil {
-		for _, a := range adapters {
-			if a.Index == ifaceIndex {
-				row.InterfaceLuid = a.LUID
-				break
-			}
-		}
-	}
 	r, _, _ := procCreateUnicastIPAddress.Call(uintptr(unsafe.Pointer(&row)))
-	if r != 0 {
+	if r != 0 && syscall.Errno(r) != windows.ERROR_OBJECT_ALREADY_EXISTS {
 		return fmt.Errorf("CreateUnicastIpAddressEntry(%s) = %w", prefix, syscall.Errno(r))
 	}
 	return nil
@@ -246,6 +349,8 @@ func DeleteIPAddress(ifaceIndex uint32, ip netip.Addr) error {
 	var row windows.MibUnicastIpAddressRow
 	row.Address = addrToSockaddrInet6(ip)
 	row.InterfaceIndex = ifaceIndex
+	row.InterfaceLuid = LUIDFromIndex(ifaceIndex)
+	row.OnLinkPrefixLength = 32
 	r, _, _ := procDeleteUnicastIPAddress.Call(uintptr(unsafe.Pointer(&row)))
 	if r != 0 {
 		return fmt.Errorf("DeleteUnicastIpAddressEntry(%s) = %w", ip, syscall.Errno(r))

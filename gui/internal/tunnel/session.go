@@ -258,19 +258,21 @@ func findInterfaceIndex(d tun.Device) (uint32, error) {
 	if !ok {
 		return 0, fmt.Errorf("TUN device does not expose LUID")
 	}
-	for i := 0; i < 10; i++ {
-		luid := luidHolder.LUID()
-		adapters, err := iphlp.Adapters()
-		if err == nil {
-			for _, a := range adapters {
-				if a.LUID == luid {
-					return a.Index, nil
-				}
-			}
+	luid := luidHolder.LUID()
+	if luid == 0 {
+		return 0, fmt.Errorf("TUN device LUID is 0")
+	}
+	var lastErr error
+	// Wintun adapter registration is asynchronous; poll up to 5s via LUID.
+	for i := 0; i < 100; i++ {
+		idx, err := iphlp.IndexFromLUID(luid)
+		if err == nil && idx != 0 {
+			return idx, nil
 		}
+		lastErr = err
 		time.Sleep(50 * time.Millisecond)
 	}
-	return 0, fmt.Errorf("could not resolve TUN interface index")
+	return 0, fmt.Errorf("could not resolve TUN interface index (LUID=0x%x): %v", luid, lastErr)
 }
 
 // SetPolicy updates the active split-routing policy without reconnecting.
