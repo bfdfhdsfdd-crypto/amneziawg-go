@@ -16,6 +16,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/ipc"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/diag"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/iphlp"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/router"
 )
@@ -125,7 +126,7 @@ func Start(cfg *Config, pol router.Policy, logf LogFunc) (*Session, error) {
 		return nil, fmt.Errorf("no IPv4 address in Interface.Address")
 	}
 	logf("info", fmt.Sprintf("步骤 3/6：初始化分流路由 (TUN IP %s, 接口索引 %d)...", tunIP, ifaceIndex))
-	rt, err := router.New(inner, tunIP, ifaceIndex, endpointIPs, pol)
+	rt, err := router.New(inner, tunIP, ifaceIndex, endpointIPs, pol, logf)
 	if err != nil {
 		inner.Close()
 		setLogRoute(nil)
@@ -190,6 +191,7 @@ func Start(cfg *Config, pol router.Policy, logf LogFunc) (*Session, error) {
 
 // monitorHandshake watches UAPI for the first completed handshake and traffic.
 func (s *Session) monitorHandshake(logf LogFunc) {
+	defer diag.Guard("tunnel.monitorHandshake")
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	handshook := false

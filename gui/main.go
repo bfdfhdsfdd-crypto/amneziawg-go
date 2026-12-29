@@ -7,6 +7,8 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
+
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/diag"
 )
 
 //go:embed all:frontend/dist
@@ -22,6 +24,8 @@ func init() {
 }
 
 func main() {
+	defer diag.Guard("main")
+	diag.Trace("app", "GUI 启动")
 	service := &AppService{}
 	app := application.New(application.Options{
 		Name:        "AmneziaWG Split",
@@ -40,6 +44,7 @@ func main() {
 	service.app = app
 
 	go func() {
+		defer diag.Guard("status-ticker")
 		for {
 			time.Sleep(time.Second)
 			service.emitStatus()
@@ -66,6 +71,7 @@ func main() {
 	win.OnWindowEvent(events.Common.WindowMaximise, func(_ *application.WindowEvent) { emitMax(true) })
 	win.OnWindowEvent(events.Common.WindowUnMaximise, func(_ *application.WindowEvent) { emitMax(false) })
 	win.OnWindowEvent(events.Common.WindowClosing, func(_ *application.WindowEvent) {
+		defer diag.Guard("WindowClosing")
 		_ = service.Disconnect()
 	})
 

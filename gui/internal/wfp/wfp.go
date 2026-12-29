@@ -19,8 +19,10 @@ const (
 	fwpEmptyType  = 0 // FWP_EMPTY
 
 	fwpMatchEqual        = 0 // FWP_MATCH_EQUAL
-	fwpMatchGreaterEqual = 2 // FWP_MATCH_GREATER_THAN_OR_EQUAL
-	fwpMatchLessEqual    = 4 // FWP_MATCH_LESS_THAN_OR_EQUAL
+	fwpMatchLess         = 1 // FWP_MATCH_LESS
+	fwpMatchGreater      = 2 // FWP_MATCH_GREATER
+	fwpMatchGreaterEqual = 3 // FWP_MATCH_GREATER_OR_EQUAL
+	fwpMatchLessEqual    = 4 // FWP_MATCH_LESS_OR_EQUAL
 	fwpMatchFlagsNoneSet = 8 // FWP_MATCH_FLAGS_NONE_SET
 
 	flagIsRawEndpoint = 0x00000010 // FWP_CONDITION_FLAG_IS_RAW_ENDPOINT
@@ -59,40 +61,58 @@ type displayData struct {
 
 type value0 struct {
 	Type  uint32
+	_     uint32 // 8-byte alignment for the union member
 	Value uint64
+}
+
+// byteBlob mirrors FWP_BYTE_BLOB (UINT32 size; UINT8 *data) with native alignment.
+type byteBlob struct {
+	Size uint32
+	_    uint32
+	Data *byte
 }
 
 type filterCondition0 struct {
 	FieldKey       windows.GUID
 	MatchType      uint32
+	_              uint32 // align FWP_VALUE0 to 8
 	ConditionValue value0
+}
+
+// action0 mirrors FWPM_ACTION0 (UINT32 type; union { GUID filterType; GUID calloutKey; }).
+type action0 struct {
+	Type uint32
+	GUID windows.GUID
 }
 
 type filter0 struct {
 	FilterKey           windows.GUID
 	DisplayData         displayData
 	Flags               uint32
+	_                   uint32 // align ProviderKey pointer to 8
 	ProviderKey         *windows.GUID
-	ProviderData        [16]byte
+	ProviderData        byteBlob
 	LayerKey            windows.GUID
 	SubLayerKey         windows.GUID
 	Weight              value0
 	NumFilterConditions uint32
+	_                   uint32 // align FilterCondition pointer to 8
 	FilterCondition     *filterCondition0
-	ActionType          uint32
-	ActionGUID          windows.GUID
-	Offset1             byte
-	ProviderContextKey  windows.GUID
-	Reserved            *windows.GUID
+	Action              action0
+	_                   uint32 // align union (UINT64 / FWP_VALUE0) to 8
 	FilterID            uint64
 	EffectiveWeight     value0
+	ProviderFlags       uint32
+	_                   uint32
+	Reserved            uint64
 }
 
 type provider0 struct {
 	ProviderKey  windows.GUID
 	DisplayData  displayData
 	Flags        uint32
-	ProviderData [16]byte
+	_            uint32 // align FWP_BYTE_BLOB to 8
+	ProviderData byteBlob
 	ServiceName  *uint16
 }
 
@@ -100,8 +120,9 @@ type sublayer0 struct {
 	SublayerKey  windows.GUID
 	DisplayData  displayData
 	Flags        uint32
+	_            uint32 // align ProviderKey pointer to 8
 	ProviderKey  *windows.GUID
-	ProviderData [16]byte
+	ProviderData byteBlob
 	Weight       uint16
 }
 
@@ -115,7 +136,7 @@ type Guard struct {
 func call(proc *windows.LazyProc, args ...uintptr) error {
 	r, _, errno := proc.Call(args...)
 	if r != 0 {
-		return fmt.Errorf("wfp %s: %w", proc.Name, errno)
+		return fmt.Errorf("wfp %s: HRESULT=0x%08x (GetLastError=%v)", proc.Name, r, errno)
 	}
 	return nil
 }
@@ -200,7 +221,7 @@ func Install(natPortStart, natPortEnd uint16) (*Guard, error) {
 		Weight:              value0{Type: fwpEmptyType},
 		NumFilterConditions: uint32(len(conditions)),
 		FilterCondition:     &conditions[0],
-		ActionType:          fwpActionBlock,
+		Action:              action0{Type: fwpActionBlock},
 	}
 	var filterID uint64
 	if err := call(procFilterAdd, uintptr(engine), uintptr(unsafe.Pointer(&f)), 0, uintptr(unsafe.Pointer(&filterID))); err != nil {

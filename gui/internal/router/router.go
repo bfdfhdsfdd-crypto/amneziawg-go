@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/diag"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/geoip"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/iphlp"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/packet"
@@ -79,7 +80,7 @@ type Router struct {
 // New creates a router around an existing WinTun device.
 // It discovers the physical uplink, opens the raw direct socket, and installs
 // WFP stack-reply suppression. Call ApplyRoutes after device.NewDevice/Up.
-func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []netip.Addr, pol Policy) (*Router, error) {
+func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []netip.Addr, pol Policy, logf ...func(level, msg string)) (*Router, error) {
 	phys, gw, err := iphlp.DefaultRoute()
 	if err != nil {
 		return nil, fmt.Errorf("discover physical default route: %w", err)
@@ -91,10 +92,16 @@ func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []neti
 	if err != nil {
 		return nil, err
 	}
+	// WFP only suppresses stack-generated RST / ICMP unreachable for NAT ports.
+	// Failure here is non-fatal: direct routing still works, but some TCP flows
+	// may receive a RST from the local stack.
 	guard, err := wfp.Install(NATPortStart, NATPortEnd)
 	if err != nil {
-		raw.Close()
-		return nil, fmt.Errorf("install WFP guard: %w", err)
+		diag.Trace("wfp", err.Error())
+		if len(logf) > 0 && logf[0] != nil {
+			logf[0]("warn", "WFP 规则安装失败（直连仍可用，部分 TCP 连接可能收到 RST）: "+err.Error())
+		}
+		guard = nil
 	}
 	r := &Router{
 		inner:      inner,
@@ -275,6 +282,7 @@ func (r *Router) refreshOwners() {
 
 func (r *Router) ownerLoop() {
 	defer r.wg.Done()
+	defer diag.Guard("router.ownerLoop")
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	cleanup := time.NewTicker(10 * time.Second)
@@ -373,6 +381,7 @@ func (r *Router) sendDirect(pkt []byte, f packet.Flow, ihl int) error {
 
 func (r *Router) recvLoop() {
 	defer r.wg.Done()
+	defer diag.Guard("router.recvLoop")
 	for {
 		pkt, err := r.raw.Recv()
 		if err != nil {

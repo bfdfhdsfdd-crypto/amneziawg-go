@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"golang.org/x/sys/windows"
 
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/diag"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/geoip"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/iphlp"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/router"
@@ -91,6 +93,14 @@ var presets = []PresetInfo{
 	{"process-exclude", "指定进程直连", "进程黑名单中的程序直连，其余走 VPN"},
 }
 
+func configDirOrTemp() string {
+	dir, err := configDir()
+	if err != nil {
+		return os.TempDir()
+	}
+	return dir
+}
+
 func configDir() (string, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
@@ -135,6 +145,7 @@ func (s *AppService) log(level, msg string) {
 		Level:   level,
 		Message: msg,
 	}
+	diag.Trace(level, msg)
 	s.mu.Lock()
 	s.logs = append(s.logs, e)
 	if len(s.logs) > 300 {
@@ -394,7 +405,15 @@ func sanitizeProfileName(name string) string {
 
 // activateProfile switches the active configuration. If the tunnel is running,
 // it is restarted with the new configuration using the current policy.
-func (s *AppService) activateProfile(name string, cfg *tunnel.Config) error {
+func (s *AppService) activateProfile(name string, cfg *tunnel.Config) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			diag.Crash("activateProfile", r, debug.Stack())
+			err = fmt.Errorf("切换配置时发生内部异常: %v", r)
+			s.setLastError(err.Error())
+			s.emitStatus()
+		}
+	}()
 	s.mu.Lock()
 	oldCfg, oldName := s.cfg, s.settings.Profile
 	sess := s.session
@@ -662,7 +681,15 @@ func (s *AppService) SavePolicy(p router.Policy) error {
 }
 
 // Connect starts the tunnel with the active profile and policy.
-func (s *AppService) Connect() error {
+func (s *AppService) Connect() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			diag.Crash("Connect", r, debug.Stack())
+			err = fmt.Errorf("启动隧道时发生内部异常: %v（详见 %s\\crash.log）", r, configDirOrTemp())
+			s.setLastError(err.Error())
+			s.emitStatus()
+		}
+	}()
 	s.mu.Lock()
 	if s.session != nil {
 		s.mu.Unlock()
@@ -710,6 +737,7 @@ func (s *AppService) setLastError(msg string) {
 
 // Disconnect stops the tunnel and removes routes.
 func (s *AppService) Disconnect() error {
+	defer diag.Guard("Disconnect")
 	s.mu.Lock()
 	sess := s.session
 	s.session = nil
@@ -725,6 +753,7 @@ func (s *AppService) Disconnect() error {
 
 // GetProcesses enumerates running processes with their executable paths.
 func (s *AppService) GetProcesses() []ProcessInfo {
+	defer diag.Guard("GetProcesses")
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil
