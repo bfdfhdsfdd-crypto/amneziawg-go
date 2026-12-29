@@ -25,6 +25,11 @@ const (
 	UDP_TABLE_OWNER_PID     = 1
 
 	IF_TYPE_WINTUN = 53
+
+	// NL_DAD_STATE / NL_PREFIX_ORIGIN / NL_SUFFIX_ORIGIN values from nldef.h.
+	dadStatePreferred     = 4
+	prefixOriginUnchanged = 16
+	suffixOriginUnchanged = 16
 )
 
 var (
@@ -33,6 +38,7 @@ var (
 	procIndexToLuid            = iphlpapi.NewProc("ConvertInterfaceIndexToLuid")
 	procCreateIpForwardEntry2  = iphlpapi.NewProc("CreateIpForwardEntry2")
 	procDeleteIpForwardEntry2  = iphlpapi.NewProc("DeleteIpForwardEntry2")
+	procInitUnicastIPAddress   = iphlpapi.NewProc("InitializeUnicastIpAddressEntry")
 	procCreateUnicastIPAddress = iphlpapi.NewProc("CreateUnicastIpAddressEntry")
 	procDeleteUnicastIPAddress = iphlpapi.NewProc("DeleteUnicastIpAddressEntry")
 	procGetExtendedTcpTable    = iphlpapi.NewProc("GetExtendedTcpTable")
@@ -289,10 +295,17 @@ func DefaultRoute() (Adapter, netip.Addr, error) {
 	return Adapter{}, netip.Addr{}, fmt.Errorf("default route interface (%d) has no IPv4 address", idx)
 }
 
-func makeForwardRow(ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) (windows.MibIpForwardRow2, error) {
+func resolveLUID(luid uint64, ifaceIndex uint32) uint64 {
+	if luid != 0 {
+		return luid
+	}
+	return LUIDFromIndex(ifaceIndex)
+}
+
+func makeForwardRow(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) (windows.MibIpForwardRow2, error) {
 	row := windows.MibIpForwardRow2{
 		InterfaceIndex:    ifaceIndex,
-		InterfaceLuid:     LUIDFromIndex(ifaceIndex),
+		InterfaceLuid:     resolveLUID(luid, ifaceIndex),
 		DestinationPrefix: windows.IpAddressPrefix{Prefix: addrToSockaddr(dest.Masked().Addr()), PrefixLength: uint8(dest.Bits())},
 		NextHop:           addrToSockaddr(gateway),
 		Metric:            metric,
@@ -303,8 +316,8 @@ func makeForwardRow(ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, me
 }
 
 // AddRoute installs a persistent-in-active-store IPv4/IPv6 route.
-func AddRoute(ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) error {
-	row, err := makeForwardRow(ifaceIndex, dest, gateway, metric)
+func AddRoute(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) error {
+	row, err := makeForwardRow(luid, ifaceIndex, dest, gateway, metric)
 	if err != nil {
 		return err
 	}
@@ -316,8 +329,8 @@ func AddRoute(ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric u
 }
 
 // DeleteRoute removes a route previously added by AddRoute.
-func DeleteRoute(ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) error {
-	row, err := makeForwardRow(ifaceIndex, dest, gateway, metric)
+func DeleteRoute(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) error {
+	row, err := makeForwardRow(luid, ifaceIndex, dest, gateway, metric)
 	if err != nil {
 		return err
 	}
@@ -328,32 +341,52 @@ func DeleteRoute(ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metri
 	return nil
 }
 
+// initUnicastRow applies Windows defaults via InitializeUnicastIpAddressEntry.
+// Without this, PrefixOrigin/SuffixOrigin default to 0 and CreateUnicastIpAddressEntry
+// fails with ERROR_INVALID_PARAMETER on newly created Wintun adapters.
+func initUnicastRow(row *windows.MibUnicastIpAddressRow) {
+	_, _, _ = procInitUnicastIPAddress.Call(uintptr(unsafe.Pointer(row)))
+	row.PrefixOrigin = prefixOriginUnchanged
+	row.SuffixOrigin = suffixOriginUnchanged
+}
+
 // AddIPAddress assigns an IP prefix to an interface.
-func AddIPAddress(ifaceIndex uint32, prefix netip.Prefix) error {
+func AddIPAddress(luid uint64, ifaceIndex uint32, prefix netip.Prefix) error {
 	var row windows.MibUnicastIpAddressRow
+	initUnicastRow(&row)
 	row.Address = addrToSockaddrInet6(prefix.Addr())
-	row.InterfaceIndex = ifaceIndex
-	row.InterfaceLuid = LUIDFromIndex(ifaceIndex)
+	luid = resolveLUID(luid, ifaceIndex)
+	if luid != 0 {
+		row.InterfaceLuid = luid
+	} else {
+		row.InterfaceIndex = ifaceIndex
+	}
 	row.OnLinkPrefixLength = uint8(prefix.Bits())
 	row.ValidLifetime = 0xffffffff
 	row.PreferredLifetime = 0xffffffff
+	row.DadState = dadStatePreferred
 	r, _, _ := procCreateUnicastIPAddress.Call(uintptr(unsafe.Pointer(&row)))
 	if r != 0 && syscall.Errno(r) != windows.ERROR_OBJECT_ALREADY_EXISTS {
-		return fmt.Errorf("CreateUnicastIpAddressEntry(%s) = %w", prefix, syscall.Errno(r))
+		return fmt.Errorf("CreateUnicastIpAddressEntry(%s, iface=%d, luid=0x%x) = %w", prefix, ifaceIndex, luid, syscall.Errno(r))
 	}
 	return nil
 }
 
 // DeleteIPAddress removes an IP address from an interface.
-func DeleteIPAddress(ifaceIndex uint32, ip netip.Addr) error {
+func DeleteIPAddress(luid uint64, ifaceIndex uint32, ip netip.Addr) error {
 	var row windows.MibUnicastIpAddressRow
+	initUnicastRow(&row)
 	row.Address = addrToSockaddrInet6(ip)
-	row.InterfaceIndex = ifaceIndex
-	row.InterfaceLuid = LUIDFromIndex(ifaceIndex)
+	luid = resolveLUID(luid, ifaceIndex)
+	if luid != 0 {
+		row.InterfaceLuid = luid
+	} else {
+		row.InterfaceIndex = ifaceIndex
+	}
 	row.OnLinkPrefixLength = 32
 	r, _, _ := procDeleteUnicastIPAddress.Call(uintptr(unsafe.Pointer(&row)))
 	if r != 0 {
-		return fmt.Errorf("DeleteUnicastIpAddressEntry(%s) = %w", ip, syscall.Errno(r))
+		return fmt.Errorf("DeleteUnicastIpAddressEntry(%s, iface=%d, luid=0x%x) = %w", ip, ifaceIndex, luid, syscall.Errno(r))
 	}
 	return nil
 }

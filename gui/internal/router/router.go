@@ -56,6 +56,7 @@ type Router struct {
 	inner      tun.Device
 	tunIP      netip.Addr
 	ifaceIndex uint32
+	ifaceLUID  uint64
 	physical   iphlp.Adapter
 	physicalGW netip.Addr
 	endpoints  map[netip.Addr]bool
@@ -113,11 +114,20 @@ func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []neti
 			diag.Trace("wfp", "New: Install ok")
 		}
 	}
+	var ifaceLUID uint64
+	if holder, ok := inner.(interface{ LUID() uint64 }); ok {
+		ifaceLUID = holder.LUID()
+	}
+	if ifaceLUID == 0 {
+		ifaceLUID = iphlp.LUIDFromIndex(ifaceIndex)
+	}
+	diag.Trace("router", fmt.Sprintf("New: ifaceIndex=%d ifaceLUID=0x%x", ifaceIndex, ifaceLUID))
 	diag.Trace("router", "New: refreshOwners start")
 	r := &Router{
 		inner:      inner,
 		tunIP:      tunIP,
 		ifaceIndex: ifaceIndex,
+		ifaceLUID:  ifaceLUID,
 		physical:   phys,
 		physicalGW: gw,
 		endpoints:  make(map[netip.Addr]bool, len(endpoints)),
@@ -144,20 +154,22 @@ func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []neti
 // ApplyRoutes assigns the tunnel IP and installs routes:
 // default via WinTun, and /32 host routes to AmneziaWG endpoints via physical gateway.
 func (r *Router) ApplyRoutes() error {
-	diag.Trace("router", fmt.Sprintf("ApplyRoutes: start iface=%d tunIP=%s gw=%s", r.ifaceIndex, r.tunIP, r.physicalGW))
-	_ = iphlp.DeleteIPAddress(r.ifaceIndex, r.tunIP)
-	if err := iphlp.AddIPAddress(r.ifaceIndex, netip.PrefixFrom(r.tunIP, 32)); err != nil {
+	diag.Trace("router", fmt.Sprintf("ApplyRoutes: start iface=%d luid=0x%x tunIP=%s gw=%s", r.ifaceIndex, r.ifaceLUID, r.tunIP, r.physicalGW))
+	_ = iphlp.DeleteIPAddress(r.ifaceLUID, r.ifaceIndex, r.tunIP)
+	if err := iphlp.AddIPAddress(r.ifaceLUID, r.ifaceIndex, netip.PrefixFrom(r.tunIP, 32)); err != nil {
 		diag.Trace("router", "ApplyRoutes: AddIPAddress failed: "+err.Error())
 		return fmt.Errorf("assign tunnel IP: %w", err)
 	}
+	diag.Trace("router", "ApplyRoutes: AddIPAddress ok")
 	zero := netip.IPv4Unspecified()
-	if err := iphlp.AddRoute(r.ifaceIndex, netip.PrefixFrom(zero, 0), zero, TunnelMetric); err != nil {
+	if err := iphlp.AddRoute(r.ifaceLUID, r.ifaceIndex, netip.PrefixFrom(zero, 0), zero, TunnelMetric); err != nil {
 		diag.Trace("router", "ApplyRoutes: AddRoute default failed: "+err.Error())
 		return fmt.Errorf("add tunnel default route: %w", err)
 	}
+	diag.Trace("router", "ApplyRoutes: AddRoute default ok")
 	for ep := range r.endpoints {
-		_ = iphlp.DeleteRoute(r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric)
-		if err := iphlp.AddRoute(r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric); err != nil {
+		_ = iphlp.DeleteRoute(r.physical.LUID, r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric)
+		if err := iphlp.AddRoute(r.physical.LUID, r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric); err != nil {
 			diag.Trace("router", "ApplyRoutes: AddRoute endpoint failed: "+err.Error())
 			return fmt.Errorf("add endpoint route %s: %w", ep, err)
 		}
@@ -169,11 +181,11 @@ func (r *Router) ApplyRoutes() error {
 // ClearRoutes reverts routes added by ApplyRoutes.
 func (r *Router) ClearRoutes() {
 	zero := netip.IPv4Unspecified()
-	_ = iphlp.DeleteRoute(r.ifaceIndex, netip.PrefixFrom(zero, 0), zero, TunnelMetric)
+	_ = iphlp.DeleteRoute(r.ifaceLUID, r.ifaceIndex, netip.PrefixFrom(zero, 0), zero, TunnelMetric)
 	for ep := range r.endpoints {
-		_ = iphlp.DeleteRoute(r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric)
+		_ = iphlp.DeleteRoute(r.physical.LUID, r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric)
 	}
-	_ = iphlp.DeleteIPAddress(r.ifaceIndex, r.tunIP)
+	_ = iphlp.DeleteIPAddress(r.ifaceLUID, r.ifaceIndex, r.tunIP)
 }
 
 // SetPolicy atomically replaces the active routing policy.
