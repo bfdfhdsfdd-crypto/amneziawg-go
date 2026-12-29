@@ -32,6 +32,7 @@ type Status struct {
 	Policy    router.Policy `json:"policy"`
 	Stats     router.Stats  `json:"stats"`
 	Uptime    int64         `json:"uptime"`
+	LastError string        `json:"lastError"`
 }
 
 // LogEntry is a timestamped log line.
@@ -70,14 +71,15 @@ type settings struct {
 
 // AppService is the Wails v3 bound service exposed to the frontend.
 type AppService struct {
-	mu       sync.Mutex
-	app      *application.App
-	win      application.Window
-	session  *tunnel.Session
-	cfg      *tunnel.Config
-	settings settings
-	logs     []LogEntry
-	started  time.Time
+	mu        sync.Mutex
+	app       *application.App
+	win       application.Window
+	session   *tunnel.Session
+	cfg       *tunnel.Config
+	settings  settings
+	logs      []LogEntry
+	started   time.Time
+	lastError string
 }
 
 var presets = []PresetInfo{
@@ -274,9 +276,10 @@ func (s *AppService) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := Status{
-		Admin:   s.IsAdmin(),
-		Profile: s.settings.Profile,
-		Policy:  s.settings.Policy,
+		Admin:     s.IsAdmin(),
+		Profile:   s.settings.Profile,
+		Policy:    s.settings.Policy,
+		LastError: s.lastError,
 	}
 	if s.session != nil && s.cfg != nil {
 		st.Connected = true
@@ -295,6 +298,22 @@ func (s *AppService) Status() Status {
 // GetCountries returns the embedded GeoIP country list.
 func (s *AppService) GetCountries() []geoip.Country {
 	return geoip.Countries()
+}
+
+// GetPresetPolicies returns each preset ID mapped to its policy (no side effects).
+func (s *AppService) GetPresetPolicies() map[string]router.Policy {
+	out := make(map[string]router.Policy, len(presets))
+	for _, p := range presets {
+		out[p.ID] = router.Preset(p.ID)
+	}
+	return out
+}
+
+// ClearLogs clears the in-memory log buffer.
+func (s *AppService) ClearLogs() {
+	s.mu.Lock()
+	s.logs = nil
+	s.mu.Unlock()
 }
 
 // GetPresets returns available routing presets.
@@ -389,6 +408,8 @@ func (s *AppService) activateProfile(name string, cfg *tunnel.Config) error {
 		s.cfg = cfg
 		s.settings.Profile = name
 		s.mu.Unlock()
+		s.log("info", "正在切换到新配置并重连隧道: "+name+" ...")
+		s.setLastError("")
 		newSess, err := tunnel.Start(cfg, pol, func(level, msg string) {
 			s.log(level, msg)
 		})
@@ -396,6 +417,7 @@ func (s *AppService) activateProfile(name string, cfg *tunnel.Config) error {
 			s.mu.Lock()
 			s.cfg = oldCfg
 			s.settings.Profile = oldName
+			s.lastError = "切换配置失败: " + err.Error()
 			s.mu.Unlock()
 			_ = s.saveSettings()
 			s.log("error", "切换配置失败: "+err.Error())
@@ -405,6 +427,7 @@ func (s *AppService) activateProfile(name string, cfg *tunnel.Config) error {
 		s.mu.Lock()
 		s.session = newSess
 		s.started = time.Now()
+		s.lastError = ""
 		s.mu.Unlock()
 		s.log("info", "已切换到配置: "+name+"（隧道已重连）")
 	} else {
@@ -647,27 +670,42 @@ func (s *AppService) Connect() error {
 	}
 	cfg := s.cfg
 	pol := s.settings.Policy
+	profName := s.settings.Profile
+	s.lastError = ""
 	s.mu.Unlock()
+	s.emitStatus()
 	if cfg == nil {
 		return fmt.Errorf("请先导入或选择配置文件")
 	}
 	if !s.IsAdmin() {
-		return fmt.Errorf("需要管理员权限：请以管理员身份运行本程序")
+		errMsg := "需要管理员权限：请以管理员身份运行本程序（或点击左下角「以管理员身份重启」）"
+		s.setLastError(errMsg)
+		s.log("error", errMsg)
+		return fmt.Errorf("%s", errMsg)
 	}
-	s.log("info", "正在启动隧道 "+s.settings.Profile+" ...")
+	s.log("info", "正在启动隧道（配置："+profName+"）...")
 	sess, err := tunnel.Start(cfg, pol, func(level, msg string) {
 		s.log(level, msg)
 	})
 	if err != nil {
-		s.log("error", err.Error())
+		s.setLastError(err.Error())
+		s.log("error", "启动隧道失败: "+err.Error())
+		s.emitStatus()
 		return err
 	}
 	s.mu.Lock()
 	s.session = sess
 	s.started = time.Now()
+	s.lastError = ""
 	s.mu.Unlock()
 	s.emitStatus()
 	return nil
+}
+
+func (s *AppService) setLastError(msg string) {
+	s.mu.Lock()
+	s.lastError = msg
+	s.mu.Unlock()
 }
 
 // Disconnect stops the tunnel and removes routes.
@@ -677,6 +715,7 @@ func (s *AppService) Disconnect() error {
 	s.session = nil
 	s.mu.Unlock()
 	if sess != nil {
+		s.log("info", "正在断开隧道并清理路由...")
 		sess.Stop()
 		s.log("info", "隧道已断开，路由已还原")
 	}

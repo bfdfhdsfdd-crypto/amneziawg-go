@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Dialogs, Events } from '@wailsio/runtime'
 import * as AppEvents from '../bindings/events'
 import * as Svc from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/appservice'
@@ -14,7 +14,26 @@ const emptyStatus: Status = {
     countryMode: RuleMode.ModeOff, countryRules: [], processFirst: true, bypassLAN: true },
   stats: { vpnPackets: 0, vpnBytes: 0, directPackets: 0, directBytes: 0,
     dropped: 0, activeNAT: 0, ownerEntries: 0, geoHit: 0, geoMiss: 0 },
-  uptime: 0,
+  uptime: 0, lastError: '',
+}
+
+function sameStrList(a: string[] | undefined | null, b: string[] | undefined | null, lower = false): boolean {
+  const norm = (arr?: string[] | null) => (arr ?? []).map((s) => (lower ? s.toLowerCase() : s)).sort()
+  const sa = norm(a)
+  const sb = norm(b)
+  return sa.length === sb.length && sa.every((v, i) => v === sb[i])
+}
+
+function policyMatches(a: Policy, b: Policy): boolean {
+  return (
+    a.defaultVPN === b.defaultVPN &&
+    a.processMode === b.processMode &&
+    a.countryMode === b.countryMode &&
+    a.processFirst === b.processFirst &&
+    a.bypassLAN === b.bypassLAN &&
+    sameStrList(a.processRules, b.processRules, true) &&
+    sameStrList(a.countryRules, b.countryRules, true)
+  )
 }
 
 function fmtBytes(n: number): string {
@@ -37,6 +56,7 @@ export default function App() {
   const [policy, setPolicy] = useState<Policy>(emptyStatus.policy)
   const [countries, setCountries] = useState<Country[]>([])
   const [presets, setPresets] = useState<PresetInfo[]>([])
+  const [presetPolicies, setPresetPolicies] = useState<Record<string, Policy>>({})
   const [profiles, setProfiles] = useState<ProfileInfo[]>([])
   const [processes, setProcesses] = useState<ProcessInfo[]>([])
   const [logs, setLogs] = useState<LogEntry[]>([])
@@ -104,8 +124,29 @@ export default function App() {
     const timer = setInterval(() => {
       Svc.WindowIsMaximized().then((m) => setMaximized(Boolean(m))).catch(() => {})
     }, 500)
+    Svc.GetPresetPolicies().then((m) => setPresetPolicies((m ?? {}) as Record<string, Policy>)).catch(() => {})
     return () => clearInterval(timer)
   }, [])
+
+  const activePresetId = useMemo(() => {
+    for (const [id, p] of Object.entries(presetPolicies)) {
+      if (p && policyMatches(policy, p)) return id
+    }
+    return ''
+  }, [policy, presetPolicies])
+
+  const activePresetName = useMemo(
+    () => presets.find((p) => p.id === activePresetId)?.name ?? '自定义策略',
+    [activePresetId, presets],
+  )
+
+  const overviewLogRef = useRef<HTMLDivElement>(null)
+  const configLogRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    for (const el of [overviewLogRef.current, configLogRef.current]) {
+      if (el) el.scrollTop = el.scrollHeight
+    }
+  }, [logs, tab])
 
   useEffect(() => {
     if (tab === 'process') {
@@ -307,10 +348,13 @@ export default function App() {
               <button
                 className={`btn ${status.connected ? 'btn-danger' : 'btn-primary'}`}
                 disabled={busy || (!status.connected && !status.profile)}
-                onClick={() => run(async () => {
-                  if (status.connected) await Svc.Disconnect()
-                  else await Svc.Connect()
-                }, status.connected ? '已断开' : '隧道已启动')}
+                onClick={() => {
+                  if (!status.connected) setTab('overview')
+                  run(async () => {
+                    if (status.connected) await Svc.Disconnect()
+                    else await Svc.Connect()
+                  }, status.connected ? '已断开' : '隧道已启动')
+                }}
               >
                 {status.connected ? '断开连接' : '连接 VPN'}
               </button>
@@ -320,18 +364,32 @@ export default function App() {
           <div className="content">
             {tab === 'overview' && (
               <>
-                <div className="section-title">分流预设</div>
+                <div className="section-head">
+                  <span className="section-title">分流预设</span>
+                  <span className="preset-current">当前：<strong>{activePresetName}</strong></span>
+                </div>
                 <div className="preset-grid">
-                  {presets.map((p) => (
-                    <button key={p.id} className="preset" onClick={() => run(async () => {
-                      const next = await Svc.ApplyPreset(p.id)
-                      setPolicy(next)
-                      notify(`已应用：${p.name}`)
-                    })}>
-                      <div className="preset-name">{p.name}</div>
-                      <div className="preset-desc">{p.description}</div>
-                    </button>
-                  ))}
+                  {presets.map((p) => {
+                    const active = activePresetId === p.id
+                    return (
+                      <button
+                        key={p.id}
+                        className={`preset ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => run(async () => {
+                          const next = await Svc.ApplyPreset(p.id)
+                          setPolicy(next)
+                          notify(`已应用：${p.name}`)
+                        })}
+                      >
+                        <div className="preset-top">
+                          <span className="preset-name">{p.name}</span>
+                          {active && <span className="preset-badge">✓ 当前</span>}
+                        </div>
+                        <div className="preset-desc">{p.description}</div>
+                      </button>
+                    )
+                  })}
                 </div>
 
                 <div className="section-title">实时流量</div>
@@ -340,6 +398,29 @@ export default function App() {
                   <div className="stat"><div className="stat-label">直连流量</div><div className="stat-val">{fmtBytes(status.stats.directBytes)}</div><div className="stat-sub">{status.stats.directPackets} 包</div></div>
                   <div className="stat"><div className="stat-label">NAT 会话</div><div className="stat-val">{status.stats.activeNAT}</div><div className="stat-sub">已识别进程 {status.stats.ownerEntries}</div></div>
                   <div className="stat"><div className="stat-label">GeoIP 缓存</div><div className="stat-val">{status.stats.geoHit + status.stats.geoMiss}</div><div className="stat-sub">命中 {status.stats.geoHit} · 丢弃 {status.stats.dropped}</div></div>
+                </div>
+
+                <div className="section-head">
+                  <span className="section-title">连接日志</span>
+                  <div className="row" style={{ margin: 0 }}>
+                    <span className={`log-state ${status.connected ? 'on' : ''}`}>{status.connected ? '隧道运行中' : '未连接'}</span>
+                    <button className="btn btn-sm" onClick={() => run(async () => { await Svc.ClearLogs(); setLogs([]) })}>清空</button>
+                  </div>
+                </div>
+                {status.lastError && !status.connected && (
+                  <div className="error-banner">
+                    <strong>连接失败：</strong>{status.lastError}
+                  </div>
+                )}
+                <div className="logbox logbox-overview" ref={overviewLogRef}>
+                  {logs.length === 0 && <div className="muted">暂无日志，点击右上角「连接 VPN」查看启动与握手日志</div>}
+                  {logs.map((l, i) => (
+                    <div key={i} className={`log-line ${l.level}`}>
+                      <span className="mono log-time">{l.time}</span>
+                      <span className="log-level">{l.level.toUpperCase()}</span>
+                      <span className="log-msg">{l.message}</span>
+                    </div>
+                  ))}
                 </div>
 
                 <div className="section-title">当前策略</div>
@@ -527,8 +608,11 @@ export default function App() {
                   }, '配置已保存并启用')}>保存并启用</button>
                 </div>
 
-                <div className="section-title">运行日志</div>
-                <div className="logbox">
+                <div className="section-head">
+                  <span className="section-title">运行日志</span>
+                  <button className="btn btn-sm" onClick={() => run(async () => { await Svc.ClearLogs(); setLogs([]) })}>清空</button>
+                </div>
+                <div className="logbox" ref={configLogRef}>
                   {logs.map((l, i) => (
                     <div key={i} className={`log-line ${l.level}`}>
                       <span className="mono log-time">{l.time}</span>
