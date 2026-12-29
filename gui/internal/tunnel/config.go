@@ -2,9 +2,12 @@
 package tunnel
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -246,6 +249,22 @@ func (c *Config) ResolveEndpoints() ([]string, []netip.Addr, error) {
 	return endpoints, ips, nil
 }
 
+// normalizeKey converts a 32-byte key from Base64 (.conf format) to lowercase
+// hex (UAPI format). Already-hex keys are returned unchanged.
+func normalizeKey(val string) (string, error) {
+	val = strings.TrimSpace(val)
+	if len(val) == 64 {
+		if _, err := hex.DecodeString(val); err == nil {
+			return strings.ToLower(val), nil
+		}
+	}
+	raw, err := base64.StdEncoding.DecodeString(val)
+	if err != nil || len(raw) != 32 {
+		return "", fmt.Errorf("invalid 32-byte key (expected Base64 or hex): %q", val)
+	}
+	return hex.EncodeToString(raw), nil
+}
+
 // UAPI renders the config as the body of an amneziawg-go UAPI "set" operation.
 // Device.IpcSet expects this body directly (without the "set=1\n" operation line
 // used by IpcHandle), so no operation header is included here.
@@ -254,16 +273,40 @@ func (c *Config) UAPI() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	priv, err := normalizeKey(c.Interface.PrivateKey)
+	if err != nil {
+		return "", fmt.Errorf("private_key: %w", err)
+	}
 	var b strings.Builder
-	b.WriteString("private_key=" + c.Interface.PrivateKey + "\n")
+	b.WriteString("private_key=" + priv + "\n")
 	if c.Interface.ListenPort > 0 {
 		fmt.Fprintf(&b, "listen_port=%d\n", c.Interface.ListenPort)
 	}
+	// AmneziaWG-specific device obfuscation parameters must be set BEFORE peers
+	// are created; emit them right after private_key.
+	for _, k := range sortedKeys(c.Interface.Extra) {
+		v := c.Interface.Extra[k]
+		if k == "header_protection_key" {
+			v, err = normalizeKey(v)
+			if err != nil {
+				return "", fmt.Errorf("header_protection_key: %w", err)
+			}
+		}
+		b.WriteString(k + "=" + v + "\n")
+	}
 	b.WriteString("replace_peers=true\n")
 	for i, p := range c.Peers {
-		b.WriteString("public_key=" + p.PublicKey + "\n")
+		pub, err := normalizeKey(p.PublicKey)
+		if err != nil {
+			return "", fmt.Errorf("peer %d public_key: %w", i, err)
+		}
+		b.WriteString("public_key=" + pub + "\n")
 		if p.PresharedKey != "" {
-			b.WriteString("preshared_key=" + p.PresharedKey + "\n")
+			psk, err := normalizeKey(p.PresharedKey)
+			if err != nil {
+				return "", fmt.Errorf("peer %d preshared_key: %w", i, err)
+			}
+			b.WriteString("preshared_key=" + psk + "\n")
 		}
 		if i < len(endpoints) {
 			b.WriteString("endpoint=" + endpoints[i] + "\n")
@@ -276,16 +319,14 @@ func (c *Config) UAPI() (string, error) {
 			b.WriteString("allowed_ip=" + a.Masked().String() + "\n")
 		}
 	}
-	// AmneziaWG-specific device obfuscation parameters must be set BEFORE peers
-	// are created; insert them right after private_key.
-	uapi := b.String()
-	if len(c.Interface.Extra) > 0 {
-		var extra strings.Builder
-		for k, v := range c.Interface.Extra {
-			extra.WriteString(k + "=" + v + "\n")
-		}
-		uapi = strings.Replace(uapi, "private_key="+c.Interface.PrivateKey+"\n",
-			"private_key="+c.Interface.PrivateKey+"\n"+extra.String(), 1)
+	return b.String(), nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
 	}
-	return uapi, nil
+	sort.Strings(keys)
+	return keys
 }

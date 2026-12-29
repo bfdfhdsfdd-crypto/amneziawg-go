@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"encoding/hex"
 	"strings"
 	"testing"
 )
@@ -53,6 +54,23 @@ func TestParseAndUAPI(t *testing.T) {
 	}
 	if strings.HasPrefix(uapi, "set=1") {
 		t.Fatal("UAPI body must not include the set=1 operation line")
+	}
+	if !strings.Contains(uapi, "private_key=") || strings.Contains(uapi, cfg.Interface.PrivateKey) {
+		t.Fatal("private_key must be converted from Base64 to hex")
+	}
+	if !strings.Contains(uapi, "public_key=") || strings.Contains(uapi, cfg.Peers[0].PublicKey) {
+		t.Fatal("public_key must be converted from Base64 to hex")
+	}
+	for _, line := range strings.Split(uapi, "\n") {
+		if strings.HasPrefix(line, "private_key=") || strings.HasPrefix(line, "public_key=") {
+			_, v, _ := strings.Cut(line, "=")
+			if len(v) != 64 {
+				t.Fatalf("UAPI key is not 64 hex chars: %s", line)
+			}
+			if _, err := hex.DecodeString(v); err != nil {
+				t.Fatalf("UAPI key is not valid hex: %s", line)
+			}
+		}
 	}
 	// Extra keys must appear before replace_peers=true
 	if strings.Index(uapi, "jc=4") > strings.Index(uapi, "replace_peers=true") {
