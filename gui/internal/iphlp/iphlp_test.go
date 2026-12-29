@@ -111,6 +111,20 @@ func TestInterfaceMetricsAndBestDefaultRoute(t *testing.T) {
 	}
 }
 
+func TestMakeForwardRowInitialized(t *testing.T) {
+	row := makeForwardRow(0x1234, 7, netip.MustParsePrefix("0.0.0.0/0"), netip.IPv4Unspecified(), 0)
+	if row.ValidLifetime != 0xffffffff || row.PreferredLifetime != 0xffffffff {
+		t.Fatalf("route lifetimes = (%d, %d); want infinite (zero-init row makes route skipped by forwarding lookup)",
+			row.ValidLifetime, row.PreferredLifetime)
+	}
+	if row.InterfaceLuid != 0x1234 || row.InterfaceIndex != 7 {
+		t.Fatalf("interface = (0x%x, %d); want (0x1234, 7)", row.InterfaceLuid, row.InterfaceIndex)
+	}
+	if row.DestinationPrefix.PrefixLength != 0 || row.Metric != 0 {
+		t.Fatalf("dest len=%d metric=%d; want 0/0", row.DestinationPrefix.PrefixLength, row.Metric)
+	}
+}
+
 func TestSetInterfaceMetricLoopback(t *testing.T) {
 	const ifTypeSoftwareLoopback = 24
 	all, err := AllAdapters()

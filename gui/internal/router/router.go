@@ -229,6 +229,12 @@ func (r *Router) traceRouteState(tag string) {
 		diag.Trace("router", fmt.Sprintf("%s: phys iface=%d metric=%d disableDefaultRoutes=%v connected=%v",
 			tag, r.physical.Index, pi.Metric, pi.DisableDefaultRoutes, pi.Connected))
 	}
+	if rows, err := iphlp.DefaultRoutes(); err == nil {
+		for _, row := range rows {
+			diag.Trace("router", fmt.Sprintf("%s: defaultRoute iface=%d luid=0x%x nh=%s metric=%d valid=%d pref=%d proto=%d origin=%d",
+				tag, row.IfaceIndex, row.LUID, row.NextHop, row.Metric, row.ValidLifetime, row.PreferredLifetime, row.Protocol, row.Origin))
+		}
+	}
 	if idx, eff, err := iphlp.BestDefaultRoute(); err == nil {
 		diag.Trace("router", fmt.Sprintf("%s: BestDefaultRoute iface=%d eff=%d (tun=%d ok=%v)",
 			tag, idx, eff, r.ifaceIndex, idx == r.ifaceIndex))
@@ -529,9 +535,10 @@ func (r *Router) sendDirect(pkt []byte, f packet.Flow, ihl int) error {
 	if f.Proto != packet.ProtoTCP && f.Proto != packet.ProtoUDP && f.Proto != packet.ProtoICMP {
 		return fmt.Errorf("unsupported direct protocol %d", f.Proto)
 	}
-	// Prevent ARP-like loops: never NAT packets whose source is already the physical IP.
+	// Packets from sockets that were opened before the tunnel came up keep the
+	// physical source address. Send them out unchanged instead of dropping.
 	if f.Src == r.physical.IPv4 {
-		return nil
+		return r.raw.Send(pkt, f.Dst)
 	}
 	outKey := natOutKey(f)
 	r.natMu.Lock()

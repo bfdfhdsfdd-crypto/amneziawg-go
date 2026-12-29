@@ -38,6 +38,8 @@ var (
 	procIndexToLuid            = iphlpapi.NewProc("ConvertInterfaceIndexToLuid")
 	procGetBestRoute2          = iphlpapi.NewProc("GetBestRoute2")
 	procSetIpInterfaceEntry    = iphlpapi.NewProc("SetIpInterfaceEntry")
+	procInitForwardEntry       = iphlpapi.NewProc("InitializeIpForwardEntry")
+	procGetIpForwardEntry2     = iphlpapi.NewProc("GetIpForwardEntry2")
 	procCreateIpForwardEntry2  = iphlpapi.NewProc("CreateIpForwardEntry2")
 	procDeleteIpForwardEntry2  = iphlpapi.NewProc("DeleteIpForwardEntry2")
 	procInitUnicastIPAddress   = iphlpapi.NewProc("InitializeUnicastIpAddressEntry")
@@ -308,25 +310,25 @@ func resolveLUID(luid uint64, ifaceIndex uint32) uint64 {
 	return LUIDFromIndex(ifaceIndex)
 }
 
-func makeForwardRow(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) (windows.MibIpForwardRow2, error) {
-	row := windows.MibIpForwardRow2{
-		InterfaceIndex:    ifaceIndex,
-		InterfaceLuid:     resolveLUID(luid, ifaceIndex),
-		DestinationPrefix: windows.IpAddressPrefix{Prefix: addrToSockaddr(dest.Masked().Addr()), PrefixLength: uint8(dest.Bits())},
-		NextHop:           addrToSockaddr(gateway),
-		Metric:            metric,
-		Protocol:          windows.MIB_IPPROTO_NT_STATIC,
-		Origin:            windows.NlroManual,
-	}
-	return row, nil
+// makeForwardRow builds a route row the same way wireguard-windows does:
+// InitializeIpForwardEntry fills required defaults (infinite lifetimes and
+// sentinel values for ignored fields). A zero-initialized row has
+// ValidLifetime=0, which leaves the route present in the table (visible to
+// GetIpForwardTable2) yet skipped by the forwarding lookup (GetBestRoute2).
+func makeForwardRow(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) windows.MibIpForwardRow2 {
+	var row windows.MibIpForwardRow2
+	_, _, _ = procInitForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
+	row.InterfaceLuid = resolveLUID(luid, ifaceIndex)
+	row.InterfaceIndex = ifaceIndex
+	row.DestinationPrefix = windows.IpAddressPrefix{Prefix: addrToSockaddr(dest.Masked().Addr()), PrefixLength: uint8(dest.Bits())}
+	row.NextHop = addrToSockaddr(gateway)
+	row.Metric = metric
+	return row
 }
 
 // AddRoute installs a persistent-in-active-store IPv4/IPv6 route.
 func AddRoute(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) error {
-	row, err := makeForwardRow(luid, ifaceIndex, dest, gateway, metric)
-	if err != nil {
-		return err
-	}
+	row := makeForwardRow(luid, ifaceIndex, dest, gateway, metric)
 	r, _, _ := procCreateIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
 	if r != 0 {
 		return fmt.Errorf("CreateIpForwardEntry2(%s) = %w", dest, syscall.Errno(r))
@@ -336,11 +338,12 @@ func AddRoute(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.A
 
 // DeleteRoute removes a route previously added by AddRoute.
 func DeleteRoute(luid uint64, ifaceIndex uint32, dest netip.Prefix, gateway netip.Addr, metric uint32) error {
-	row, err := makeForwardRow(luid, ifaceIndex, dest, gateway, metric)
-	if err != nil {
-		return err
+	key := makeForwardRow(luid, ifaceIndex, dest, gateway, metric)
+	r, _, _ := procGetIpForwardEntry2.Call(uintptr(unsafe.Pointer(&key)))
+	if r != 0 {
+		return fmt.Errorf("GetIpForwardEntry2(%s) = %w", dest, syscall.Errno(r))
 	}
-	r, _, _ := procDeleteIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+	r, _, _ = procDeleteIpForwardEntry2.Call(uintptr(unsafe.Pointer(&key)))
 	if r != 0 {
 		return fmt.Errorf("DeleteIpForwardEntry2(%s) = %w", dest, syscall.Errno(r))
 	}
@@ -464,6 +467,50 @@ func SetInterfaceMetric(luid uint64, ifaceIndex uint32, metric uint32) error {
 		return fmt.Errorf("SetIpInterfaceEntry(iface=%d, metric=%d) = %w", ifaceIndex, metric, syscall.Errno(r))
 	}
 	return nil
+}
+
+// RouteEntry is an IPv4 default route row as returned by GetIpForwardTable2.
+type RouteEntry struct {
+	IfaceIndex        uint32
+	LUID              uint64
+	NextHop           netip.Addr
+	Metric            uint32
+	ValidLifetime     uint32
+	PreferredLifetime uint32
+	Protocol          uint32
+	Origin            uint32
+}
+
+// DefaultRoutes lists all IPv4 0.0.0.0/0 rows currently in the routing table.
+func DefaultRoutes() ([]RouteEntry, error) {
+	var table *windows.MibIpForwardTable2
+	if err := windows.GetIpForwardTable2(afInet, &table); err != nil {
+		return nil, err
+	}
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+	var out []RouteEntry
+	for i := range table.Rows() {
+		row := &table.Rows()[i]
+		if row.DestinationPrefix.PrefixLength != 0 {
+			continue
+		}
+		ip, ok := sockaddrToAddr(row.DestinationPrefix.Prefix)
+		if !ok || !ip.IsUnspecified() {
+			continue
+		}
+		nh, _ := sockaddrToAddr(row.NextHop)
+		out = append(out, RouteEntry{
+			IfaceIndex:        row.InterfaceIndex,
+			LUID:              row.InterfaceLuid,
+			NextHop:           nh,
+			Metric:            row.Metric,
+			ValidLifetime:     row.ValidLifetime,
+			PreferredLifetime: row.PreferredLifetime,
+			Protocol:          row.Protocol,
+			Origin:            row.Origin,
+		})
+	}
+	return out, nil
 }
 
 // BestRoute asks the Windows routing engine which interface it would use for
