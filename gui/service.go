@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -24,6 +26,7 @@ import (
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/iphlp"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/latency"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/router"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/speedtest"
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/tunnel"
 )
 
@@ -76,6 +79,15 @@ type ProcessInfo struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
 	PID  uint32 `json:"pid"`
+}
+
+// ProfileTestResult reports endpoint latency and, when the profile is the
+// active connected tunnel, measured download throughput.
+type ProfileTestResult struct {
+	LatencyMs    int     `json:"latencyMs"`
+	DownloadMbps float64 `json:"downloadMbps"`
+	SpeedTested  bool    `json:"speedTested"`
+	Error        string  `json:"error"`
 }
 
 // PresetInfo describes a routing preset.
@@ -891,6 +903,57 @@ func (s *AppService) GetProcesses() []ProcessInfo {
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
 	return out
+}
+
+// TestProfile measures endpoint latency for a saved profile. When the profile
+// is the active connected tunnel it also measures download throughput.
+func (s *AppService) TestProfile(name string) ProfileTestResult {
+	res := ProfileTestResult{LatencyMs: -1}
+	defer diag.Guard("TestProfile")
+	cfg, err := s.loadProfile(name)
+	if err != nil {
+		res.Error = "读取配置失败: " + err.Error()
+		return res
+	}
+	eps, ips, err := cfg.ResolveEndpoints()
+	if err != nil || len(ips) == 0 {
+		res.Error = "无法解析 Endpoint"
+		return res
+	}
+	var port uint16
+	if len(eps) > 0 {
+		if _, ps, e := net.SplitHostPort(eps[0]); e == nil {
+			if v, e2 := strconv.Atoi(ps); e2 == nil && v > 0 && v < 65536 {
+				port = uint16(v)
+			}
+		}
+	}
+	res.LatencyMs = latency.Measure(ips[0], port)
+	if res.LatencyMs < 0 {
+		res.Error = "延迟超时"
+	}
+	s.mu.Lock()
+	active := s.session != nil && s.settings.Profile == name
+	s.mu.Unlock()
+	if active {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		mbps, _, err := speedtest.DownloadDefault(ctx)
+		cancel()
+		if err == nil && mbps > 0 {
+			res.DownloadMbps = math.Round(mbps*10) / 10
+			res.SpeedTested = true
+			if res.LatencyMs >= 0 {
+				s.log("info", fmt.Sprintf("测速完成（%s）：延迟 %d ms，下行 %.1f Mbps", name, res.LatencyMs, res.DownloadMbps))
+			} else {
+				s.log("info", fmt.Sprintf("测速完成（%s）：下行 %.1f Mbps", name, res.DownloadMbps))
+			}
+		} else if err != nil {
+			if res.Error == "" {
+				res.Error = "测速失败: " + err.Error()
+			}
+		}
+	}
+	return res
 }
 
 // GeoIPLookup returns the country code and name for an IP (diagnostics).

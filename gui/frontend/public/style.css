@@ -276,3 +276,22 @@ nav { display: flex; flex-direction: column; gap: 4px; }
 .content-overview .decision-list { max-height: none; flex: 1; overflow-y: auto; }
 .content-overview .logbox-overview { flex: 0 1 140px; min-height: 64px; height: 140px; max-height: 140px; }
 .ok-text { color: var(--accent2); }
+
+/* Config page: profile table with inline speed test */
+.panel-head-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.profile-table { display: flex; flex-direction: column; overflow-x: auto; }
+.pt-head, .pt-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.3fr) minmax(85px, 0.9fr) minmax(110px, 1.1fr) 135px auto;
+  gap: 10px; align-items: center; padding: 8px 2px;
+  border-bottom: 1px solid #232b3d; font-size: 12px; min-width: 700px;
+}
+.pt-head { color: var(--muted); font-size: 11px; border-bottom: 1px solid var(--border); }
+.pt-row:last-child { border-bottom: none; }
+.pt-row:hover { background: rgba(255, 255, 255, 0.02); }
+.pt-cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-cell .tag-active { margin-left: 6px; }
+.pt-sub { font-size: 10px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.pt-actions .btn { padding: 4px 7px; font-size: 11px; }
+.test-res { white-space: nowrap; font-family: "Cascadia Mono", Consolas, monospace; }

@@ -4,7 +4,7 @@ import * as AppEvents from '../bindings/events'
 import * as Svc from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/appservice'
 import { RuleMode, type Policy } from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/router/models'
 import type { Country } from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/geoip/models'
-import type { LogEntry, PresetInfo, ProcessInfo, ProfileInfo, Status } from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/models'
+import type { LogEntry, PresetInfo, ProcessInfo, ProfileInfo, ProfileTestResult, Status } from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/models'
 
 type Tab = 'overview' | 'process' | 'country' | 'config'
 
@@ -88,6 +88,8 @@ export default function App() {
   const [renaming, setRenaming] = useState('')
   const [renameValue, setRenameValue] = useState('')
   const [rate, setRate] = useState({ rx: 0, tx: 0 })
+  const [testRes, setTestRes] = useState<Record<string, ProfileTestResult>>({})
+  const [testing, setTesting] = useState<Record<string, boolean>>({})
   const rateRef = useRef<{ t: number; rx: number; tx: number } | null>(null)
 
   useEffect(() => {
@@ -250,6 +252,22 @@ export default function App() {
     await refreshProfiles()
     notify(`已复制为 ${dst}`)
   })
+
+  const testProfile = useCallback(async (name: string) => {
+    setTesting((t) => ({ ...t, [name]: true }))
+    try {
+      const r = await Svc.TestProfile(name)
+      setTestRes((m) => ({ ...m, [name]: r }))
+    } catch (e: any) {
+      setTestRes((m) => ({ ...m, [name]: { latencyMs: -1, downloadMbps: 0, speedTested: false, error: String(e?.message ?? e) } }))
+    } finally {
+      setTesting((t) => {
+        const n = { ...t }
+        delete n[name]
+        return n
+      })
+    }
+  }, [])
 
   const commitRename = (oldName: string) => run(async () => {
     await Svc.RenameProfile(oldName, renameValue)
@@ -624,34 +642,69 @@ export default function App() {
               <>
                 <div className="section-title">配置文件</div>
                 <div className="panel">
-                  <div className="panel-head">已保存配置 ({profiles.length})</div>
-                  <div className="row" style={{ marginBottom: 10 }}>
-                    <button className="btn btn-primary" disabled={busy} onClick={importConfigFiles}>导入 .conf 文件…</button>
-                    <button className="btn" onClick={startNewProfile}>新建配置</button>
-                    <span className="hint" style={{ margin: 0 }}>支持多配置保存与即时切换；连接状态下切换会自动重连隧道。</span>
+                  <div className="panel-head-row">
+                    <div className="panel-head" style={{ margin: 0 }}>已保存配置 ({profiles.length})</div>
+                    <div className="row" style={{ margin: 0 }}>
+                      <button className="btn btn-primary" disabled={busy} onClick={importConfigFiles}>导入 .conf 文件…</button>
+                      <button className="btn" onClick={startNewProfile}>新建配置</button>
+                      <button className="btn" disabled={profiles.length === 0} onClick={() => profiles.forEach((p) => testProfile(p.name))}>测速全部</button>
+                    </div>
                   </div>
+                  <div className="hint" style={{ marginTop: 8 }}>支持多配置保存与即时切换；连接状态下切换会自动重连隧道。当前已连接的配置测速时会同时测下载速度。</div>
                   {profiles.length === 0 && <div className="muted">尚无配置，请导入 AmneziaWG .conf 文件或在下方粘贴配置内容</div>}
-                  {profiles.map((p) => {
-                    const active = status.profile === p.name
-                    return (
-                      <div className="profile-row" key={p.name}>
-                        {renaming === p.name ? (
-                          <div className="row" style={{ flex: 1 }}>
-                            <input className="input" value={renameValue} onChange={(e) => setRenameValue(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') commitRename(p.name) }} autoFocus />
-                            <button className="btn btn-primary" onClick={() => commitRename(p.name)}>确定</button>
-                            <button className="btn" onClick={() => setRenaming('')}>取消</button>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="mono">
+                  {profiles.length > 0 && (
+                    <div className="profile-table">
+                      <div className="pt-head">
+                        <span>配置</span>
+                        <span>地址</span>
+                        <span>Endpoint</span>
+                        <span>测速</span>
+                        <span style={{ textAlign: 'right' }}>操作</span>
+                      </div>
+                      {profiles.map((p) => {
+                        const active = status.profile === p.name
+                        const res = testRes[p.name]
+                        const isTesting = !!testing[p.name]
+                        if (renaming === p.name) {
+                          return (
+                            <div className="pt-row" key={p.name}>
+                              <div className="row" style={{ gridColumn: '1 / -1', margin: 0 }}>
+                                <input className="input" value={renameValue} onChange={(e) => setRenameValue(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') commitRename(p.name) }} autoFocus />
+                                <button className="btn btn-primary" onClick={() => commitRename(p.name)}>确定</button>
+                                <button className="btn" onClick={() => setRenaming('')}>取消</button>
+                              </div>
+                            </div>
+                          )
+                        }
+                        return (
+                          <div className="pt-row" key={p.name}>
+                            <div className="pt-cell mono" title={p.name}>
                               <strong>{p.name}</strong>
                               {active && <span className="tag-active">当前</span>}
-                              <div className="muted">{p.address} · {p.endpoint}{p.modified ? ` · ${p.modified}` : ''}</div>
+                              {p.modified && <div className="muted pt-sub">{p.modified}</div>}
                             </div>
-                            <div className="row">
+                            <div className="pt-cell mono" title={p.address}>{p.address}</div>
+                            <div className="pt-cell mono" title={p.endpoint}>{p.endpoint}</div>
+                            <div className="pt-cell">
+                              {isTesting ? (
+                                <span className="muted">测速中…</span>
+                              ) : res ? (
+                                <span className="test-res">
+                                  {res.latencyMs >= 0
+                                    ? <span className="ok-text">{res.latencyMs} ms</span>
+                                    : <span className="warn-text">超时</span>}
+                                  {res.speedTested && <span> · ↓ {res.downloadMbps} Mbps</span>}
+                                  {res.error && <div className="muted pt-sub" title={res.error}>{res.error}</div>}
+                                </span>
+                              ) : (
+                                <span className="muted">—</span>
+                              )}
+                            </div>
+                            <div className="pt-actions">
                               <button className="btn btn-primary" disabled={busy || active} onClick={() => run(async () => {
                                 await Svc.SelectProfile(p.name); await refreshProfiles()
                               }, `已切换到 ${p.name}`)}>{active ? '使用中' : '切换'}</button>
+                              <button className="btn" disabled={isTesting} onClick={() => testProfile(p.name)}>{isTesting ? '…' : '测速'}</button>
                               <button className="btn" onClick={() => { setRenaming(p.name); setRenameValue(p.name) }}>重命名</button>
                               <button className="btn" onClick={() => duplicateProfile(p.name)}>复制</button>
                               <button className="btn" onClick={() => loadProfileForEdit(p.name)}>编辑</button>
@@ -660,11 +713,11 @@ export default function App() {
                                 await Svc.DeleteProfile(p.name); await refreshProfiles()
                               }, '已删除')}>删除</button>
                             </div>
-                          </>
-                        )}
-                      </div>
-                    )
-                  })}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="panel">
