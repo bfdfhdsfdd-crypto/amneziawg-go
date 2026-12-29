@@ -4,3 +4,4 @@ amneziawg-go
 gui/bin/
 gui/frontend/node_modules/
 gui/frontend/dist/
+.workbuddy/
