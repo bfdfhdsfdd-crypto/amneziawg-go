@@ -303,3 +303,13 @@ nav { display: flex; flex-direction: column; gap: 4px; }
 }
 .th-sort:hover, .th-sort.active { color: var(--text); }
 .sort-arrow { font-size: 8px; line-height: 1; }
+
+/* Sidebar connection block: profile selector + connect button */
+.sidebar-conn {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 0 0 14px; margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-label { font-size: 10px; color: var(--muted); letter-spacing: 0.04em; padding: 0 2px; }
+.sidebar-conn .profile-select { width: 100%; min-width: 0; height: 32px; }
+.sidebar-connect { width: 100%; padding: 9px 12px; font-size: 13px; }

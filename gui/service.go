@@ -99,10 +99,15 @@ type PresetInfo struct {
 }
 
 type settings struct {
-	Profile     string                       `json:"profile"`
-	Policy      router.Policy                `json:"policy"`
-	TestResults map[string]ProfileTestResult `json:"testResults,omitempty"`
+	Profile            string                       `json:"profile"`
+	Policy             router.Policy                `json:"policy"`
+	TestResults        map[string]ProfileTestResult `json:"testResults,omitempty"`
+	TestResultsVersion int                          `json:"testResultsVersion,omitempty"`
 }
+
+// testResultsVersion invalidates cached measurements produced by older, less
+// accurate probes (for example the TCP fallback that returned local proxy RTTs).
+const testResultsVersion = 2
 
 // AppService is the Wails v3 bound service exposed to the frontend.
 type AppService struct {
@@ -181,6 +186,11 @@ func newAppService(app *application.App) *AppService {
 	}
 	if s.settings.TestResults == nil {
 		s.settings.TestResults = map[string]ProfileTestResult{}
+	}
+	if s.settings.TestResultsVersion != testResultsVersion {
+		s.settings.TestResults = map[string]ProfileTestResult{}
+		s.settings.TestResultsVersion = testResultsVersion
+		_ = s.saveSettings()
 	}
 	s.log("info", "AmneziaWG Split 服务已启动")
 	return s
@@ -981,6 +991,7 @@ func (s *AppService) storeTestResult(name string, res ProfileTestResult) {
 	if s.settings.TestResults == nil {
 		s.settings.TestResults = map[string]ProfileTestResult{}
 	}
+	s.settings.TestResultsVersion = testResultsVersion
 	res.TestedAt = time.Now().UnixMilli()
 	s.settings.TestResults[name] = res
 	s.mu.Unlock()

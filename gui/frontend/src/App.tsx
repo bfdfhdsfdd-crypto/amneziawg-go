@@ -309,6 +309,18 @@ export default function App() {
     }
   }, [])
 
+  const testAllProfiles = useCallback(async () => {
+    const queue = profiles.map((p) => p.name)
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      for (;;) {
+        const name = queue.shift()
+        if (!name) return
+        await testProfile(name)
+      }
+    })
+    await Promise.all(workers)
+  }, [profiles, testProfile])
+
   const commitRename = (oldName: string) => run(async () => {
     await Svc.RenameProfile(oldName, renameValue)
     await refreshProfiles()
@@ -383,6 +395,42 @@ export default function App() {
               <div className="brand-sub">进程 · 国家分流</div>
             </div>
           </div>
+          <div className="sidebar-conn">
+            <div className="sidebar-label">当前配置</div>
+                <select
+                  className="select profile-select mono"
+                  aria-label="切换配置"
+                  title="切换配置（连接状态下自动重连）"
+                  value={status.profile}
+                  disabled={busy || profiles.length === 0}
+                  onChange={(e) => {
+                    const name = e.target.value
+                    if (!name) return
+                    run(async () => {
+                      await Svc.SelectProfile(name)
+                      await refreshProfiles()
+                    }, `已切换到 ${name}`)
+                  }}
+                >
+                  {!status.profile && <option value="">未选择配置</option>}
+                  {profiles.map((p) => (
+                    <option key={p.name} value={p.name}>{p.name}</option>
+                  ))}
+                </select>
+                <button
+                  className={`btn sidebar-connect ${status.connected ? 'btn-danger' : 'btn-primary'}`}
+                  disabled={busy || (!status.connected && !status.profile)}
+                  onClick={() => {
+                    if (!status.connected) setTab('overview')
+                    run(async () => {
+                      if (status.connected) await Svc.Disconnect()
+                      else await Svc.Connect()
+                    }, status.connected ? '已断开' : '隧道已启动')
+                  }}
+                >
+                  {status.connected ? '断开连接' : '连接 VPN'}
+                </button>
+          </div>
           <nav>
             {([
               ['overview', '概览', '◈'],
@@ -421,41 +469,6 @@ export default function App() {
                 </span>
               )}
             </div>
-            <div className="topbar-right">
-              <select
-                className="select profile-select mono"
-                aria-label="切换配置"
-                title="切换配置（连接状态下自动重连）"
-                value={status.profile}
-                disabled={busy || profiles.length === 0}
-                onChange={(e) => {
-                  const name = e.target.value
-                  if (!name) return
-                  run(async () => {
-                    await Svc.SelectProfile(name)
-                    await refreshProfiles()
-                  }, `已切换到 ${name}`)
-                }}
-              >
-                {!status.profile && <option value="">未选择配置</option>}
-                {profiles.map((p) => (
-                  <option key={p.name} value={p.name}>{p.name}</option>
-                ))}
-              </select>
-              <button
-                className={`btn ${status.connected ? 'btn-danger' : 'btn-primary'}`}
-                disabled={busy || (!status.connected && !status.profile)}
-                onClick={() => {
-                  if (!status.connected) setTab('overview')
-                  run(async () => {
-                    if (status.connected) await Svc.Disconnect()
-                    else await Svc.Connect()
-                  }, status.connected ? '已断开' : '隧道已启动')
-                }}
-              >
-                {status.connected ? '断开连接' : '连接 VPN'}
-              </button>
-            </div>
           </header>
 
           <div className={`content ${tab === 'overview' ? 'content-overview' : ''}`}>
@@ -476,7 +489,7 @@ export default function App() {
                       <div className="status-sub mono">
                         {status.connected
                           ? `${status.interface} · ${status.tunnelIP} · ${fmtUptime(status.uptime)}`
-                          : '点击右上角「连接 VPN」启动隧道'}
+                          : '点击左侧「连接 VPN」启动隧道'}
                       </div>
                     </div>
                     <div className="status-mini">
@@ -687,7 +700,7 @@ export default function App() {
                     <div className="row" style={{ margin: 0 }}>
                       <button className="btn btn-primary" disabled={busy} onClick={importConfigFiles}>导入 .conf 文件…</button>
                       <button className="btn" onClick={startNewProfile}>新建配置</button>
-                      <button className="btn" disabled={profiles.length === 0} onClick={() => profiles.forEach((p) => testProfile(p.name))}>测速全部</button>
+                      <button className="btn" disabled={profiles.length === 0} onClick={testAllProfiles}>测速全部</button>
                     </div>
                   </div>
                   <div className="hint" style={{ marginTop: 8 }}>支持多配置保存与即时切换；连接状态下切换会自动重连隧道。当前已连接的配置测速时会同时测下载速度。</div>

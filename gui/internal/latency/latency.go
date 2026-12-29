@@ -2,11 +2,9 @@
 package latency
 
 import (
-	"errors"
 	"fmt"
-	"net"
 	"net/netip"
-	"strconv"
+	"sort"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,25 +19,37 @@ var (
 	procIcmpCloseHandle = iphlpapi.NewProc("IcmpCloseHandle")
 )
 
-// Measure returns the round-trip latency to ip:port in milliseconds.
-// It tries ICMP echo first (works for IPv4 targets) and falls back to a TCP
-// handshake probe when ICMP is filtered. Returns -1 when nothing responds.
-func Measure(ip netip.Addr, port uint16) int {
-	if ip.Is4() {
-		if ms, err := pingICMP(ip, 1000); err == nil {
-			return ms
-		}
+const (
+	probeCount    = 3
+	probeTimeout  = 700 * time.Millisecond
+	probeInterval = 40 * time.Millisecond
+)
+
+// Measure returns the round-trip latency to ip in milliseconds, using the
+// median of up to three ICMP echo replies. It returns -1 when the host does
+// not answer ICMP.
+//
+// A TCP handshake probe is deliberately not used as a fallback: the endpoint
+// port runs WireGuard over UDP, and any local transparent proxy / TUN (Clash,
+// etc.) accepts TCP connects locally in a few milliseconds, which produced
+// bogus 2-7 ms readings for overseas servers.
+func Measure(ip netip.Addr, _ uint16) int {
+	if !ip.Is4() {
+		return -1
 	}
-	if ms, err := tcpProbe(ip, port, 1500*time.Millisecond); err == nil {
-		return ms
+	rtts, err := pingICMP(ip, probeCount, probeTimeout, probeInterval)
+	if err != nil || len(rtts) == 0 {
+		return -1
 	}
-	return -1
+	sort.Ints(rtts)
+	return rtts[len(rtts)/2]
 }
 
-func pingICMP(ip netip.Addr, timeoutMs uint32) (int, error) {
+// pingICMP sends count echo requests and returns the RTTs of successful replies.
+func pingICMP(ip netip.Addr, count int, timeout, interval time.Duration) ([]int, error) {
 	h, _, callErr := procIcmpCreateFile.Call()
 	if h == 0 || h == uintptr(syscall.InvalidHandle) {
-		return 0, fmt.Errorf("IcmpCreateFile: %v", callErr)
+		return nil, fmt.Errorf("IcmpCreateFile: %v", callErr)
 	}
 	defer procIcmpCloseHandle.Call(h)
 
@@ -50,43 +60,40 @@ func pingICMP(ip netip.Addr, timeoutMs uint32) (int, error) {
 	var req [8]byte
 	copy(req[:], "latency!")
 	var reply [128]byte
-	r, _, err := procIcmpSendEcho.Call(
-		h,
-		uintptr(addr),
-		uintptr(unsafe.Pointer(&req[0])),
-		uintptr(len(req)),
-		0,
-		uintptr(unsafe.Pointer(&reply[0])),
-		uintptr(len(reply)),
-		uintptr(timeoutMs),
-	)
-	if r == 0 {
-		return 0, fmt.Errorf("IcmpSendEcho: %v", err)
-	}
-	// ICMP_ECHO_REPLY: Address DWORD @0, Status DWORD @4, RoundTripTime DWORD @8.
-	status := *(*uint32)(unsafe.Pointer(&reply[4]))
-	if status != 0 {
-		return 0, fmt.Errorf("icmp status %d", status)
-	}
-	rtt := *(*uint32)(unsafe.Pointer(&reply[8]))
-	return int(rtt), nil
-}
-
-func tcpProbe(ip netip.Addr, port uint16, timeout time.Duration) (int, error) {
-	if port == 0 {
-		return 0, errors.New("no port")
-	}
-	start := time.Now()
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))), timeout)
-	elapsed := time.Since(start)
-	if err != nil {
-		// A fast RST to the WireGuard UDP port still proves the host is
-		// reachable and gives a valid round-trip estimate.
-		if errors.Is(err, windows.WSAECONNREFUSED) && elapsed < timeout {
-			return int(elapsed.Milliseconds()), nil
+	var rtts []int
+	var lastErr error
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			time.Sleep(interval)
 		}
-		return 0, err
+		r, _, err := procIcmpSendEcho.Call(
+			h,
+			uintptr(addr),
+			uintptr(unsafe.Pointer(&req[0])),
+			uintptr(len(req)),
+			0,
+			uintptr(unsafe.Pointer(&reply[0])),
+			uintptr(len(reply)),
+			uintptr(timeout.Milliseconds()),
+		)
+		if r == 0 {
+			lastErr = fmt.Errorf("IcmpSendEcho: %v", err)
+			continue
+		}
+		// ICMP_ECHO_REPLY: Address DWORD @0, Status DWORD @4, RoundTripTime DWORD @8.
+		status := *(*uint32)(unsafe.Pointer(&reply[4]))
+		if status != 0 {
+			lastErr = fmt.Errorf("icmp status %d", status)
+			continue
+		}
+		rtt := *(*uint32)(unsafe.Pointer(&reply[8]))
+		rtts = append(rtts, int(rtt))
 	}
-	_ = c.Close()
-	return int(elapsed.Milliseconds()), nil
+	if len(rtts) == 0 {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no icmp reply")
+		}
+		return nil, lastErr
+	}
+	return rtts, nil
 }
