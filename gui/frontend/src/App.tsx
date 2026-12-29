@@ -135,14 +135,15 @@ export default function App() {
   useEffect(() => {
     Promise.all([
       Svc.Status(), Svc.GetCountries(), Svc.GetPresets(), Svc.ListProfiles(), Svc.GetLogs(),
-      Svc.WindowIsMaximized(),
-    ]).then(([st, cs, ps, pr, lg, max]) => {
+      Svc.WindowIsMaximized(), Svc.GetTestResults(),
+    ]).then(([st, cs, ps, pr, lg, max, tr]) => {
       if (st) { setStatus(st); setPolicy(st.policy) }
       setCountries(cs ?? [])
       setPresets(ps ?? [])
       setProfiles(pr ?? [])
       setLogs(lg ?? [])
       setMaximized(Boolean(max))
+      setTestRes((tr ?? {}) as Record<string, ProfileTestResult>)
     }).catch((e) => notify(String(e), true))
 
     const offStatus = Events.On(AppEvents.Status, (ev: any) => {
@@ -298,7 +299,7 @@ export default function App() {
       const r = await Svc.TestProfile(name)
       setTestRes((m) => ({ ...m, [name]: r }))
     } catch (e: any) {
-      setTestRes((m) => ({ ...m, [name]: { latencyMs: -1, downloadMbps: 0, speedTested: false, error: String(e?.message ?? e) } }))
+      setTestRes((m) => ({ ...m, [name]: { latencyMs: -1, downloadMbps: 0, speedTested: false, error: String(e?.message ?? e), testedAt: Date.now() } }))
     } finally {
       setTesting((t) => {
         const n = { ...t }

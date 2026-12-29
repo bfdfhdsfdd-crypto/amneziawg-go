@@ -25,6 +25,75 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 `
 
+// TestMain isolates every test from the real %APPDATA% settings and profiles,
+// so running `go test` never overwrites the user's selected profile, routing
+// policy or cached test results.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "amneziawg-split-test-")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("AMNEZIAWG_SPLIT_CONFIG_DIR", dir)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func TestSettingsPersistence(t *testing.T) {
+	s := newAppService(nil)
+	if err := s.ImportConfig("persist-profile", testConf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyPreset("cn-only"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePolicy(router.Policy{
+		DefaultVPN:   false,
+		ProcessMode:  router.ModeInclude,
+		ProcessRules: []string{"C:////Windows////notepad.exe"},
+		CountryMode:  router.ModeInclude,
+		CountryRules: []string{"CN"},
+		ProcessFirst: true,
+		BypassLAN:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.storeTestResult("persist-profile", ProfileTestResult{LatencyMs: 42, DownloadMbps: 88.8, SpeedTested: true})
+
+	// Simulate restart: a fresh service must reload profile, policy and tests.
+	s2 := newAppService(nil)
+	st := s2.Status()
+	if st.Profile != "persist-profile" {
+		t.Fatalf("profile after restart = %q", st.Profile)
+	}
+	if st.Policy.ProcessMode != router.ModeInclude || len(st.Policy.ProcessRules) != 1 || st.Policy.ProcessRules[0] != "C:////Windows////notepad.exe" {
+		t.Fatalf("policy after restart = %+v", st.Policy)
+	}
+	if st.Policy.CountryMode != router.ModeInclude || len(st.Policy.CountryRules) != 1 || st.Policy.CountryRules[0] != "CN" {
+		t.Fatalf("country policy after restart = %+v", st.Policy)
+	}
+	results := s2.GetTestResults()
+	if r, ok := results["persist-profile"]; !ok || r.LatencyMs != 42 || r.DownloadMbps != 88.8 || !r.SpeedTested || r.TestedAt == 0 {
+		t.Fatalf("test results after restart = %+v", results)
+	}
+	// Rename keeps the cached result; delete removes it.
+	if err := s2.RenameProfile("persist-profile", "renamed-profile"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.GetTestResults()["renamed-profile"]; !ok {
+		t.Fatal("test result not moved on rename")
+	}
+	if err := s2.DeleteProfile("renamed-profile"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.GetTestResults()["renamed-profile"]; ok {
+		t.Fatal("test result not dropped on delete")
+	}
+	if s2.Status().Profile != "" {
+		t.Fatalf("profile after delete = %q", s2.Status().Profile)
+	}
+}
+
 func TestServiceBasics(t *testing.T) {
 	s := &AppService{}
 	if len(s.GetCountries()) < 200 {

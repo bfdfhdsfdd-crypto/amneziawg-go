@@ -88,6 +88,7 @@ type ProfileTestResult struct {
 	DownloadMbps float64 `json:"downloadMbps"`
 	SpeedTested  bool    `json:"speedTested"`
 	Error        string  `json:"error"`
+	TestedAt     int64   `json:"testedAt"`
 }
 
 // PresetInfo describes a routing preset.
@@ -98,8 +99,9 @@ type PresetInfo struct {
 }
 
 type settings struct {
-	Profile string        `json:"profile"`
-	Policy  router.Policy `json:"policy"`
+	Profile     string                       `json:"profile"`
+	Policy      router.Policy                `json:"policy"`
+	TestResults map[string]ProfileTestResult `json:"testResults,omitempty"`
 }
 
 // AppService is the Wails v3 bound service exposed to the frontend.
@@ -135,6 +137,12 @@ func configDirOrTemp() string {
 }
 
 func configDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("AMNEZIAWG_SPLIT_CONFIG_DIR")); override != "" {
+		if err := os.MkdirAll(filepath.Join(override, "profiles"), 0700); err != nil {
+			return "", err
+		}
+		return override, nil
+	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
@@ -162,11 +170,17 @@ func newAppService(app *application.App) *AppService {
 			s.cfg = cfg
 		}
 	}
+	if !validPolicy(s.settings.Policy) {
+		s.settings.Policy = router.DefaultPolicy()
+	}
 	if s.settings.Policy.ProcessRules == nil {
 		s.settings.Policy.ProcessRules = []string{}
 	}
 	if s.settings.Policy.CountryRules == nil {
 		s.settings.Policy.CountryRules = []string{}
+	}
+	if s.settings.TestResults == nil {
+		s.settings.TestResults = map[string]ProfileTestResult{}
 	}
 	s.log("info", "AmneziaWG Split 服务已启动")
 	return s
@@ -251,16 +265,53 @@ func (s *AppService) stopLatencyMonitor() {
 	s.latencyMs.Store(-1)
 }
 
+// validPolicy reports whether p looks like a policy written by this app rather
+// than a zero-initialized struct from a corrupted or partial settings file.
+func validPolicy(p router.Policy) bool {
+	if p.ProcessMode != router.ModeOff && p.ProcessMode != router.ModeInclude && p.ProcessMode != router.ModeExclude {
+		return false
+	}
+	if p.CountryMode != router.ModeOff && p.CountryMode != router.ModeInclude && p.CountryMode != router.ModeExclude {
+		return false
+	}
+	// DefaultPolicy (global) has DefaultVPN=true; a completely zero policy is
+	// never produced by the UI, so treat it as invalid.
+	if !p.DefaultVPN && p.ProcessMode == router.ModeOff && p.CountryMode == router.ModeOff && !p.ProcessFirst && !p.BypassLAN {
+		return false
+	}
+	return true
+}
+
+// saveSettings atomically persists a snapshot of settings (profile, routing
+// policy and cached profile test results) to settings.json.
 func (s *AppService) saveSettings() error {
+	s.mu.Lock()
+	snap := s.settings
+	snap.TestResults = make(map[string]ProfileTestResult, len(s.settings.TestResults))
+	for k, v := range s.settings.TestResults {
+		snap.TestResults[k] = v
+	}
+	if snap.Policy.ProcessRules != nil {
+		snap.Policy.ProcessRules = append([]string(nil), snap.Policy.ProcessRules...)
+	}
+	if snap.Policy.CountryRules != nil {
+		snap.Policy.CountryRules = append([]string(nil), snap.Policy.CountryRules...)
+	}
+	s.mu.Unlock()
 	dir, err := configDir()
 	if err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(s.settings, "", "  ")
+	b, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "settings.json"), b, 0600)
+	path := filepath.Join(dir, "settings.json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func (s *AppService) profilePath(name string) (string, error) {
@@ -586,6 +637,8 @@ func (s *AppService) ImportConfig(name, content string) error {
 	if err := os.WriteFile(p, []byte(content), 0600); err != nil {
 		return err
 	}
+	s.dropTestResult(name)
+	_ = s.saveSettings()
 	return s.activateProfile(name, cfg)
 }
 
@@ -607,6 +660,8 @@ func (s *AppService) ImportConfigFromFile(path string) (string, error) {
 	if err := os.WriteFile(p, b, 0600); err != nil {
 		return "", err
 	}
+	s.dropTestResult(name)
+	_ = s.saveSettings()
 	if err := s.activateProfile(name, cfg); err != nil {
 		return "", err
 	}
@@ -642,13 +697,14 @@ func (s *AppService) DeleteProfile(name string) error {
 	if err := os.Remove(p); err != nil {
 		return err
 	}
+	s.dropTestResult(name)
 	if active {
 		s.mu.Lock()
 		s.settings.Profile = ""
 		s.cfg = nil
 		s.mu.Unlock()
-		_ = s.saveSettings()
 	}
+	_ = s.saveSettings()
 	s.log("info", "已删除配置: "+name)
 	s.emitStatus()
 	return nil
@@ -679,10 +735,12 @@ func (s *AppService) RenameProfile(oldName, newName string) error {
 	if active {
 		s.settings.Profile = newName
 	}
-	s.mu.Unlock()
-	if active {
-		_ = s.saveSettings()
+	if res, ok := s.settings.TestResults[oldName]; ok {
+		delete(s.settings.TestResults, oldName)
+		s.settings.TestResults[newName] = res
 	}
+	s.mu.Unlock()
+	_ = s.saveSettings()
 	s.log("info", "已重命名配置: "+oldName+" -> "+newName)
 	s.emitStatus()
 	return nil
@@ -715,6 +773,8 @@ func (s *AppService) DuplicateProfile(srcName, dstName string) error {
 	if err := os.WriteFile(dstPath, b, 0600); err != nil {
 		return err
 	}
+	s.dropTestResult(dstName)
+	_ = s.saveSettings()
 	s.log("info", "已复制配置: "+srcName+" -> "+dstName)
 	s.emitStatus()
 	return nil
@@ -905,11 +965,40 @@ func (s *AppService) GetProcesses() []ProcessInfo {
 	return out
 }
 
+// GetTestResults returns cached endpoint latency/speed results per profile.
+func (s *AppService) GetTestResults() map[string]ProfileTestResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]ProfileTestResult, len(s.settings.TestResults))
+	for k, v := range s.settings.TestResults {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *AppService) storeTestResult(name string, res ProfileTestResult) {
+	s.mu.Lock()
+	if s.settings.TestResults == nil {
+		s.settings.TestResults = map[string]ProfileTestResult{}
+	}
+	res.TestedAt = time.Now().UnixMilli()
+	s.settings.TestResults[name] = res
+	s.mu.Unlock()
+	_ = s.saveSettings()
+}
+
+func (s *AppService) dropTestResult(name string) {
+	s.mu.Lock()
+	delete(s.settings.TestResults, name)
+	s.mu.Unlock()
+}
+
 // TestProfile measures endpoint latency for a saved profile. When the profile
 // is the active connected tunnel it also measures download throughput.
 func (s *AppService) TestProfile(name string) ProfileTestResult {
 	res := ProfileTestResult{LatencyMs: -1}
 	defer diag.Guard("TestProfile")
+	defer func() { s.storeTestResult(name, res) }()
 	cfg, err := s.loadProfile(name)
 	if err != nil {
 		res.Error = "读取配置失败: " + err.Error()
