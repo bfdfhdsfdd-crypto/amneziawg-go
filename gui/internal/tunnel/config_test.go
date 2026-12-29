@@ -43,13 +43,16 @@ func TestParseAndUAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"set=1\n", "jc=4\n", "h1=1-3\n", "s1=15\n",
+		"jc=4\n", "h1=1-3\n", "s1=15\n",
 		"endpoint=203.0.113.10:51820\n", "allowed_ip=0.0.0.0/0\n",
 		"persistent_keepalive_interval=25\n",
 	} {
 		if !strings.Contains(uapi, want) {
 			t.Fatalf("UAPI missing %q:\n%s", want, uapi)
 		}
+	}
+	if strings.HasPrefix(uapi, "set=1") {
+		t.Fatal("UAPI body must not include the set=1 operation line")
 	}
 	// Extra keys must appear before replace_peers=true
 	if strings.Index(uapi, "jc=4") > strings.Index(uapi, "replace_peers=true") {

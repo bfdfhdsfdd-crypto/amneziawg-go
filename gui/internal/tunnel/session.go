@@ -148,6 +148,13 @@ func Start(cfg *Config, pol router.Policy, logf LogFunc) (*Session, error) {
 		setLogRoute(nil)
 		return nil, err
 	}
+	var uapiKeys []string
+	for _, line := range strings.Split(uapiConf, "\n") {
+		if k, _, ok := strings.Cut(line, "="); ok {
+			uapiKeys = append(uapiKeys, k)
+		}
+	}
+	logf("debug", "UAPI 字段: "+strings.Join(uapiKeys, ", "))
 	if err := dev.IpcSet(uapiConf); err != nil {
 		dev.Close()
 		rt.Close()

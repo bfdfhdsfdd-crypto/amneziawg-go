@@ -246,14 +246,15 @@ func (c *Config) ResolveEndpoints() ([]string, []netip.Addr, error) {
 	return endpoints, ips, nil
 }
 
-// UAPI renders the config as an amneziawg-go UAPI "set=1" payload.
+// UAPI renders the config as the body of an amneziawg-go UAPI "set" operation.
+// Device.IpcSet expects this body directly (without the "set=1\n" operation line
+// used by IpcHandle), so no operation header is included here.
 func (c *Config) UAPI() (string, error) {
 	endpoints, _, err := c.ResolveEndpoints()
 	if err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	b.WriteString("set=1\n")
 	b.WriteString("private_key=" + c.Interface.PrivateKey + "\n")
 	if c.Interface.ListenPort > 0 {
 		fmt.Fprintf(&b, "listen_port=%d\n", c.Interface.ListenPort)
