@@ -7,6 +7,7 @@ import type { Country } from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg
 import type { LogEntry, PresetInfo, ProcessInfo, ProfileInfo, ProfileTestResult, Status } from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/models'
 
 type Tab = 'overview' | 'process' | 'country' | 'config'
+type SortKey = 'name' | 'address' | 'endpoint' | 'latency'
 
 const emptyStatus: Status = {
   connected: false, admin: false, interface: '', tunnelIP: '', endpoints: [],
@@ -90,6 +91,8 @@ export default function App() {
   const [rate, setRate] = useState({ rx: 0, tx: 0 })
   const [testRes, setTestRes] = useState<Record<string, ProfileTestResult>>({})
   const [testing, setTesting] = useState<Record<string, boolean>>({})
+  const [sortKey, setSortKey] = useState<SortKey>('name')
+  const [sortAsc, setSortAsc] = useState(true)
   const rateRef = useRef<{ t: number; rx: number; tx: number } | null>(null)
 
   useEffect(() => {
@@ -252,6 +255,42 @@ export default function App() {
     await refreshProfiles()
     notify(`已复制为 ${dst}`)
   })
+
+  const sortBy = useCallback((k: SortKey) => {
+    if (sortKey === k) {
+      setSortAsc((a) => !a)
+    } else {
+      setSortKey(k)
+      setSortAsc(true)
+    }
+  }, [sortKey])
+
+  const sortedProfiles = useMemo(() => {
+    const list = [...profiles]
+    if (sortKey === 'latency') {
+      list.sort((a, b) => {
+        const ra = testRes[a.name]
+        const rb = testRes[b.name]
+        const la = ra && ra.latencyMs >= 0 ? ra.latencyMs : Infinity
+        const lb = rb && rb.latencyMs >= 0 ? rb.latencyMs : Infinity
+        if (la === lb) return a.name.localeCompare(b.name)
+        if (la === Infinity) return 1
+        if (lb === Infinity) return -1
+        return sortAsc ? la - lb : lb - la
+      })
+      return list
+    }
+    const val = (p: ProfileInfo) => {
+      if (sortKey === 'address') return (p.address || '').toLowerCase()
+      if (sortKey === 'endpoint') return (p.endpoint || '').toLowerCase()
+      return (p.name || '').toLowerCase()
+    }
+    list.sort((a, b) => {
+      const c = val(a).localeCompare(val(b))
+      return sortAsc ? c : -c
+    })
+    return list
+  }, [profiles, sortKey, sortAsc, testRes])
 
   const testProfile = useCallback(async (name: string) => {
     setTesting((t) => ({ ...t, [name]: true }))
@@ -421,35 +460,6 @@ export default function App() {
           <div className={`content ${tab === 'overview' ? 'content-overview' : ''}`}>
             {tab === 'overview' && (
               <>
-                <div className="section-head">
-                  <span className="section-title">分流预设</span>
-                  <span className="preset-current">当前：<strong>{activePresetName}</strong></span>
-                </div>
-                <div className="preset-grid">
-                  {presets.map((p) => {
-                    const active = activePresetId === p.id
-                    return (
-                      <button
-                        key={p.id}
-                        className={`preset ${active ? 'active' : ''}`}
-                        aria-pressed={active}
-                        title={`${p.name} — ${p.description}`}
-                        onClick={() => run(async () => {
-                          const next = await Svc.ApplyPreset(p.id)
-                          setPolicy(next)
-                          notify(`已应用：${p.name}`)
-                        })}
-                      >
-                        <div className="preset-top">
-                          <span className="preset-name">{p.name}</span>
-                          {active && <span className="preset-badge">✓ 当前</span>}
-                        </div>
-                        <div className="preset-desc">{p.description}</div>
-                      </button>
-                    )
-                  })}
-                </div>
-
                 {status.connected && !status.defaultRouteOK && (
                   <div className="error-banner">
                     <strong>默认路由未接管：</strong>系统默认路由仍未指向隧道网卡（当前有效 Metric {status.defaultRouteEffective || '—'}），代理不会生效。请断开后重新连接；若仍失败，请检查是否有其他 VPN 或路由策略覆盖了默认路由。
@@ -482,6 +492,35 @@ export default function App() {
                     <span>NAT 会话 <strong>{status.stats.activeNAT}</strong></span>
                     <span>物理出口 <strong>{status.physicalName || '—'}</strong></span>
                   </div>
+                </div>
+
+                <div className="section-head">
+                  <span className="section-title">分流预设</span>
+                  <span className="preset-current">当前：<strong>{activePresetName}</strong></span>
+                </div>
+                <div className="preset-grid">
+                  {presets.map((p) => {
+                    const active = activePresetId === p.id
+                    return (
+                      <button
+                        key={p.id}
+                        className={`preset ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        title={`${p.name} — ${p.description}`}
+                        onClick={() => run(async () => {
+                          const next = await Svc.ApplyPreset(p.id)
+                          setPolicy(next)
+                          notify(`已应用：${p.name}`)
+                        })}
+                      >
+                        <div className="preset-top">
+                          <span className="preset-name">{p.name}</span>
+                          {active && <span className="preset-badge">✓ 当前</span>}
+                        </div>
+                        <div className="preset-desc">{p.description}</div>
+                      </button>
+                    )
+                  })}
                 </div>
 
                 <div className="section-head">
@@ -655,13 +694,25 @@ export default function App() {
                   {profiles.length > 0 && (
                     <div className="profile-table">
                       <div className="pt-head">
-                        <span>配置</span>
-                        <span>地址</span>
-                        <span>Endpoint</span>
-                        <span>测速</span>
+                        {([
+                          ['name', '配置'],
+                          ['address', '地址'],
+                          ['endpoint', 'Endpoint'],
+                          ['latency', '测速'],
+                        ] as [SortKey, string][]).map(([k, label]) => (
+                          <button
+                            key={k}
+                            className={`th-sort ${sortKey === k ? 'active' : ''}`}
+                            onClick={() => sortBy(k)}
+                            title="点击切换排序"
+                          >
+                            {label}
+                            <span className="sort-arrow">{sortKey === k ? (sortAsc ? '▲' : '▼') : ''}</span>
+                          </button>
+                        ))}
                         <span style={{ textAlign: 'right' }}>操作</span>
                       </div>
-                      {profiles.map((p) => {
+                      {sortedProfiles.map((p) => {
                         const active = status.profile === p.name
                         const res = testRes[p.name]
                         const isTesting = !!testing[p.name]

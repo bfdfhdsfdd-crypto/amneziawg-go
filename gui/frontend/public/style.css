@@ -295,3 +295,11 @@ nav { display: flex; flex-direction: column; gap: 4px; }
 .pt-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
 .pt-actions .btn { padding: 4px 7px; font-size: 11px; }
 .test-res { white-space: nowrap; font-family: "Cascadia Mono", Consolas, monospace; }
+
+.content-overview > .section-title:first-child { margin-top: 0; }
+.th-sort {
+  background: none; border: 0; padding: 0; cursor: pointer; color: var(--muted);
+  font-size: 11px; font-family: inherit; text-align: left; display: flex; align-items: center; gap: 3px;
+}
+.th-sort:hover, .th-sort.active { color: var(--text); }
+.sort-arrow { font-size: 8px; line-height: 1; }
