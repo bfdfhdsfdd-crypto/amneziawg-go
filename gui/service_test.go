@@ -1,10 +1,13 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/router"
+	"golang.org/x/sys/windows"
 )
 
 const testConf = `[Interface]
@@ -61,5 +64,56 @@ func TestServiceBasics(t *testing.T) {
 	}
 	if len(s.GetProcesses()) == 0 {
 		t.Fatal("no processes enumerated")
+	}
+}
+
+func TestAdminDetection(t *testing.T) {
+	s := &AppService{}
+	want := windows.GetCurrentProcessToken().IsElevated()
+	if got := s.IsAdmin(); got != want {
+		t.Fatalf("IsAdmin() = %v, want %v", got, want)
+	}
+}
+
+func TestSanitizeProfileName(t *testing.T) {
+	cases := map[string]string{
+		"my-server.conf":   "my-server",
+		"bad/name:1*.conf": "bad_name_1",
+		"  ..  ":           "profile",
+		"":                 "profile",
+	}
+	for in, want := range cases {
+		if got := sanitizeProfileName(in); got != want {
+			t.Errorf("sanitizeProfileName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestImportExportConfigFile(t *testing.T) {
+	s := &AppService{}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "server-one.conf")
+	dst := filepath.Join(dir, "exported.conf")
+	if err := os.WriteFile(src, []byte(testConf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	name, err := s.ImportConfigFromFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "server-one" {
+		t.Fatalf("imported name = %q", name)
+	}
+	defer s.DeleteProfile(name)
+	if err := s.ExportConfigFile(name, dst); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(dst)
+	if err != nil || string(b) != testConf {
+		t.Fatalf("exported content mismatch: %v", err)
+	}
+	content, err := s.GetProfileContent(name)
+	if err != nil || content != testConf {
+		t.Fatalf("GetProfileContent mismatch: %v", err)
 	}
 }

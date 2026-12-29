@@ -71,6 +71,7 @@ type settings struct {
 type AppService struct {
 	mu       sync.Mutex
 	app      *application.App
+	win      application.Window
 	session  *tunnel.Session
 	cfg      *tunnel.Config
 	settings settings
@@ -186,7 +187,12 @@ func (s *AppService) loadProfile(name string) (*tunnel.Config, error) {
 
 // IsAdmin reports whether the current process has Administrator privileges.
 func (s *AppService) IsAdmin() bool {
-	token := windows.Token(0)
+	// Token(0) is an invalid handle; GetCurrentProcessToken returns the
+	// current process pseudo token (-4) accepted by GetTokenInformation.
+	token := windows.GetCurrentProcessToken()
+	if token.IsElevated() {
+		return true
+	}
 	groups, err := token.GetTokenGroups()
 	if err != nil {
 		return false
@@ -202,6 +208,64 @@ func (s *AppService) IsAdmin() bool {
 		}
 	}
 	return false
+}
+
+// WindowMinimize minimizes the frameless main window.
+func (s *AppService) WindowMinimize() {
+	if s.win != nil {
+		s.win.Minimise()
+	}
+}
+
+// WindowToggleMaximize toggles maximized state of the frameless main window.
+func (s *AppService) WindowToggleMaximize() {
+	if s.win != nil {
+		s.win.ToggleMaximise()
+	}
+}
+
+// WindowIsMaximized reports whether the main window is maximized.
+func (s *AppService) WindowIsMaximized() bool {
+	if s.win == nil {
+		return false
+	}
+	return s.win.IsMaximised()
+}
+
+// WindowClose closes the main window (and stops the tunnel via the closing hook).
+func (s *AppService) WindowClose() {
+	if s.win != nil {
+		s.win.Close()
+	}
+}
+
+// RestartAsAdmin relaunches the application with a UAC elevation prompt.
+func (s *AppService) RestartAsAdmin() error {
+	if s.IsAdmin() {
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	verb, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
+	}
+	file, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	if err := windows.ShellExecute(0, verb, file, nil, nil, windows.SW_SHOWNORMAL); err != nil {
+		return fmt.Errorf("提权启动失败: %w", err)
+	}
+	if s.app != nil {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			s.app.Quit()
+		}()
+	}
+	return nil
 }
 
 // Status returns the current connection state, policy and counters.
@@ -280,16 +344,83 @@ func (s *AppService) ListProfiles() []ProfileInfo {
 	return out
 }
 
+func sanitizeProfileName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.TrimSuffix(name, ".conf")
+	var b strings.Builder
+	for _, r := range name {
+		if r == '/' || r == '\\' || r == ':' || r == '.' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
+			b.WriteByte('_')
+			continue
+		}
+		if r < 32 {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.Trim(b.String(), " _")
+	if len(out) > 80 {
+		out = out[:80]
+	}
+	if out == "" || out == ".." {
+		return "profile"
+	}
+	return out
+}
+
+// activateProfile switches the active configuration. If the tunnel is running,
+// it is restarted with the new configuration using the current policy.
+func (s *AppService) activateProfile(name string, cfg *tunnel.Config) error {
+	s.mu.Lock()
+	oldCfg, oldName := s.cfg, s.settings.Profile
+	sess := s.session
+	pol := s.settings.Policy
+	s.mu.Unlock()
+
+	if sess != nil {
+		sess.Stop()
+		s.mu.Lock()
+		s.session = nil
+		s.cfg = cfg
+		s.settings.Profile = name
+		s.mu.Unlock()
+		newSess, err := tunnel.Start(cfg, pol, func(level, msg string) {
+			s.log(level, msg)
+		})
+		if err != nil {
+			s.mu.Lock()
+			s.cfg = oldCfg
+			s.settings.Profile = oldName
+			s.mu.Unlock()
+			_ = s.saveSettings()
+			s.log("error", "切换配置失败: "+err.Error())
+			s.emitStatus()
+			return fmt.Errorf("切换配置失败: %w", err)
+		}
+		s.mu.Lock()
+		s.session = newSess
+		s.started = time.Now()
+		s.mu.Unlock()
+		s.log("info", "已切换到配置: "+name+"（隧道已重连）")
+	} else {
+		s.mu.Lock()
+		s.cfg = cfg
+		s.settings.Profile = name
+		s.mu.Unlock()
+		s.log("info", "已选择配置: "+name)
+	}
+	_ = s.saveSettings()
+	s.emitStatus()
+	return nil
+}
+
 // ImportConfig validates and saves an AmneziaWG .conf profile.
 func (s *AppService) ImportConfig(name, content string) error {
 	cfg, err := tunnel.ParseConfig(content)
 	if err != nil {
 		return fmt.Errorf("配置校验失败: %w", err)
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "profile"
-	}
+	name = sanitizeProfileName(name)
 	p, err := s.profilePath(name)
 	if err != nil {
 		return err
@@ -297,19 +428,53 @@ func (s *AppService) ImportConfig(name, content string) error {
 	if err := os.WriteFile(p, []byte(content), 0600); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.cfg = cfg
-	s.settings.Profile = name
-	s.mu.Unlock()
-	_ = s.saveSettings()
-	s.log("info", "已导入配置: "+name)
-	s.emitStatus()
-	return nil
+	return s.activateProfile(name, cfg)
+}
+
+// ImportConfigFromFile reads a .conf file from disk, validates and imports it.
+func (s *AppService) ImportConfigFromFile(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	cfg, err := tunnel.ParseConfig(string(b))
+	if err != nil {
+		return "", fmt.Errorf("配置校验失败: %w", err)
+	}
+	name := sanitizeProfileName(filepath.Base(path))
+	p, err := s.profilePath(name)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(p, b, 0600); err != nil {
+		return "", err
+	}
+	if err := s.activateProfile(name, cfg); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// ExportConfigFile writes a saved profile to the specified path.
+func (s *AppService) ExportConfigFile(name, path string) error {
+	p, err := s.profilePath(name)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0600)
 }
 
 // DeleteProfile removes a saved profile.
 func (s *AppService) DeleteProfile(name string) error {
-	if s.settings.Profile == name && s.session != nil {
+	s.mu.Lock()
+	active := s.settings.Profile == name
+	connected := s.session != nil
+	s.mu.Unlock()
+	if active && connected {
 		return fmt.Errorf("请先断开连接再删除当前配置")
 	}
 	p, err := s.profilePath(name)
@@ -319,34 +484,25 @@ func (s *AppService) DeleteProfile(name string) error {
 	if err := os.Remove(p); err != nil {
 		return err
 	}
-	if s.settings.Profile == name {
+	if active {
 		s.mu.Lock()
 		s.settings.Profile = ""
 		s.cfg = nil
 		s.mu.Unlock()
 		_ = s.saveSettings()
 	}
+	s.log("info", "已删除配置: "+name)
 	s.emitStatus()
 	return nil
 }
 
-// SelectProfile chooses a saved profile as active.
+// SelectProfile chooses a saved profile as active (reconnects if connected).
 func (s *AppService) SelectProfile(name string) error {
 	cfg, err := s.loadProfile(name)
 	if err != nil {
 		return fmt.Errorf("读取配置失败: %w", err)
 	}
-	s.mu.Lock()
-	if s.session != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("请先断开当前连接")
-	}
-	s.cfg = cfg
-	s.settings.Profile = name
-	s.mu.Unlock()
-	_ = s.saveSettings()
-	s.emitStatus()
-	return nil
+	return s.activateProfile(name, cfg)
 }
 
 // GetProfileContent returns the raw content of a saved profile.

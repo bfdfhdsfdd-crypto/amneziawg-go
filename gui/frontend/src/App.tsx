@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Events } from '@wailsio/runtime'
+import { Dialogs, Events } from '@wailsio/runtime'
 import * as AppEvents from '../bindings/events'
 import * as Svc from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/appservice'
 import { RuleMode, type Policy } from '../bindings/github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/router/models'
@@ -41,6 +41,7 @@ export default function App() {
   const [processes, setProcesses] = useState<ProcessInfo[]>([])
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [busy, setBusy] = useState(false)
+  const [maximized, setMaximized] = useState(false)
   const [toast, setToast] = useState<{ text: string; err: boolean } | null>(null)
   const [procQuery, setProcQuery] = useState('')
   const [countryQuery, setCountryQuery] = useState('')
@@ -48,6 +49,7 @@ export default function App() {
   const [ipResult, setIpResult] = useState('')
   const [newProfileName, setNewProfileName] = useState('')
   const [newProfileText, setNewProfileText] = useState('')
+  const [editingProfile, setEditingProfile] = useState('')
 
   const notify = useCallback((text: string, err = false) => {
     setToast({ text, err })
@@ -73,12 +75,14 @@ export default function App() {
   useEffect(() => {
     Promise.all([
       Svc.Status(), Svc.GetCountries(), Svc.GetPresets(), Svc.ListProfiles(), Svc.GetLogs(),
-    ]).then(([st, cs, ps, pr, lg]) => {
+      Svc.WindowIsMaximized(),
+    ]).then(([st, cs, ps, pr, lg, max]) => {
       if (st) { setStatus(st); setPolicy(st.policy) }
       setCountries(cs ?? [])
       setPresets(ps ?? [])
       setProfiles(pr ?? [])
       setLogs(lg ?? [])
+      setMaximized(Boolean(max))
     }).catch((e) => notify(String(e), true))
 
     const offStatus = Events.On(AppEvents.Status, (ev: any) => {
@@ -88,7 +92,10 @@ export default function App() {
       const entry = ev.data as LogEntry
       setLogs((prev) => [...prev.slice(-299), entry])
     })
-    return () => { offStatus(); offLog() }
+    const offMax = Events.On(AppEvents.WindowMaximized, (ev: any) => {
+      setMaximized(Boolean(ev.data))
+    })
+    return () => { offStatus(); offLog(); offMax() }
   }, [notify])
 
   useEffect(() => {
@@ -116,6 +123,42 @@ export default function App() {
     savePolicy({ ...policy, countryRules: nextRules })
   }
 
+  const importConfigFiles = () => run(async () => {
+    const chosen = await Dialogs.OpenFile({
+      Title: '选择 AmneziaWG 配置文件',
+      CanChooseFiles: true,
+      AllowsMultipleSelection: true,
+      Filters: [{ DisplayName: 'AmneziaWG 配置 (*.conf)', Pattern: '*.conf' }],
+    })
+    const paths = Array.isArray(chosen) ? chosen : chosen ? [chosen] : []
+    if (paths.length === 0) return
+    const imported: string[] = []
+    for (const p of paths) {
+      const name = await Svc.ImportConfigFromFile(p)
+      imported.push(name)
+    }
+    await refreshProfiles()
+    notify(`已导入配置：${imported.join('、')}`)
+  })
+
+  const exportConfigFile = (name: string) => run(async () => {
+    const path = await Dialogs.SaveFile({
+      Title: '导出配置文件',
+      Filename: `${name}.conf`,
+      Filters: [{ DisplayName: 'AmneziaWG 配置 (*.conf)', Pattern: '*.conf' }],
+    })
+    if (!path) return
+    await Svc.ExportConfigFile(name, path)
+    notify(`已导出：${path}`)
+  })
+
+  const loadProfileForEdit = (name: string) => run(async () => {
+    const content = await Svc.GetProfileContent(name)
+    setEditingProfile(name)
+    setNewProfileName(name)
+    setNewProfileText(content)
+  })
+
   const filteredProcesses = useMemo(() => {
     const q = procQuery.trim().toLowerCase()
     if (!q) return processes.slice(0, 120)
@@ -139,252 +182,289 @@ export default function App() {
 
   return (
     <div className="app">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="logo">AWG</div>
-          <div>
-            <div className="brand-title">AmneziaWG Split</div>
-            <div className="brand-sub">进程 · 国家分流</div>
-          </div>
+      <div className="titlebar" onDoubleClick={() => { Svc.WindowToggleMaximize() }}>
+        <div className="titlebar-left">
+          <img className="titlebar-icon" src="/icon.png" alt="" />
+          <span className="titlebar-text">AmneziaWG Split</span>
+          <span className="titlebar-sub">— 进程 · 国家分流</span>
         </div>
-        <nav>
-          {([
-            ['overview', '概览', '◈'],
-            ['process', '进程分流', '▤'],
-            ['country', '国家分流', '◎'],
-            ['config', '配置 / 日志', '⚙'],
-          ] as [Tab, string, string][]).map(([id, label, icon]) => (
-            <button key={id} className={`nav-item ${tab === id ? 'active' : ''}`} onClick={() => setTab(id)}>
-              <span className="nav-icon">{icon}</span>{label}
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-foot">
-          <div className={`badge ${status.admin ? 'ok' : 'warn'}`}>
-            {status.admin ? '● 管理员权限' : '▲ 非管理员（无法启动隧道）'}
-          </div>
-          <div className="version">Wails v3 · amneziawg-go v3</div>
+        <div className="window-controls" onDoubleClick={(e) => e.stopPropagation()}>
+          <button className="win-btn" title="最小化" onClick={() => Svc.WindowMinimize()}>&#x2212;</button>
+          <button className="win-btn" title={maximized ? '还原' : '最大化'} onClick={() => Svc.WindowToggleMaximize()}>
+            {maximized ? '&#x2752;' : '&#x25A1;'}
+          </button>
+          <button className="win-btn win-close" title="关闭" onClick={() => Svc.WindowClose()}>&#x00D7;</button>
         </div>
-      </aside>
+      </div>
 
-      <main className="main">
-        <header className="topbar">
-          <div className="topbar-left">
-            <span className={`status-dot ${status.connected ? 'on' : ''}`} />
-            <span className="status-text">{status.connected ? '已连接' : '未连接'}</span>
-            {status.connected && <span className="mono muted">{status.interface} · {status.tunnelIP} · {fmtUptime(status.uptime)}</span>}
+      <div className="workspace">
+        <aside className="sidebar">
+          <div className="brand">
+            <img className="logo" src="/icon.png" alt="" />
+            <div>
+              <div className="brand-title">AmneziaWG Split</div>
+              <div className="brand-sub">进程 · 国家分流</div>
+            </div>
           </div>
-          <div className="topbar-right">
-            {status.profile && <span className="chip-plain mono">{status.profile}</span>}
-            <button
-              className={`btn ${status.connected ? 'btn-danger' : 'btn-primary'}`}
-              disabled={busy || (!status.connected && !status.profile)}
-              onClick={() => run(async () => {
-                if (status.connected) await Svc.Disconnect()
-                else await Svc.Connect()
-              }, status.connected ? '已断开' : '隧道已启动')}
-            >
-              {status.connected ? '断开连接' : '连接 VPN'}
-            </button>
+          <nav>
+            {([
+              ['overview', '概览', '◈'],
+              ['process', '进程分流', '▤'],
+              ['country', '国家分流', '◎'],
+              ['config', '配置 / 日志', '⚙'],
+            ] as [Tab, string, string][]).map(([id, label, icon]) => (
+              <button key={id} className={`nav-item ${tab === id ? 'active' : ''}`} onClick={() => setTab(id)}>
+                <span className="nav-icon">{icon}</span>{label}
+              </button>
+            ))}
+          </nav>
+          <div className="sidebar-foot">
+            <div className={`badge ${status.admin ? 'ok' : 'warn'}`}>
+              {status.admin ? '● 管理员权限' : '▲ 非管理员（无法启动隧道）'}
+            </div>
+            {!status.admin && (
+              <button className="btn btn-admin" onClick={() => run(async () => {
+                await Svc.RestartAsAdmin()
+              }, '正在以管理员权限重启…')}>以管理员身份重启</button>
+            )}
+            <div className="version">Wails v3 · amneziawg-go v3</div>
           </div>
-        </header>
+        </aside>
 
-        <div className="content">
-          {tab === 'overview' && (
-            <>
-              <div className="section-title">分流预设</div>
-              <div className="preset-grid">
-                {presets.map((p) => (
-                  <button key={p.id} className="preset" onClick={() => run(async () => {
-                    const next = await Svc.ApplyPreset(p.id)
-                    setPolicy(next)
-                    notify(`已应用：${p.name}`)
-                  })}>
-                    <div className="preset-name">{p.name}</div>
-                    <div className="preset-desc">{p.description}</div>
-                  </button>
-                ))}
-              </div>
+        <main className="main">
+          <header className="topbar">
+            <div className="topbar-left">
+              <span className={`status-dot ${status.connected ? 'on' : ''}`} />
+              <span className="status-text">{status.connected ? '已连接' : '未连接'}</span>
+              {status.connected && <span className="mono muted">{status.interface} · {status.tunnelIP} · {fmtUptime(status.uptime)}</span>}
+            </div>
+            <div className="topbar-right">
+              {status.profile && <span className="chip-plain mono">{status.profile}</span>}
+              <button
+                className={`btn ${status.connected ? 'btn-danger' : 'btn-primary'}`}
+                disabled={busy || (!status.connected && !status.profile)}
+                onClick={() => run(async () => {
+                  if (status.connected) await Svc.Disconnect()
+                  else await Svc.Connect()
+                }, status.connected ? '已断开' : '隧道已启动')}
+              >
+                {status.connected ? '断开连接' : '连接 VPN'}
+              </button>
+            </div>
+          </header>
 
-              <div className="section-title">实时流量</div>
-              <div className="stat-grid">
-                <div className="stat"><div className="stat-label">VPN 流量</div><div className="stat-val">{fmtBytes(status.stats.vpnBytes)}</div><div className="stat-sub">{status.stats.vpnPackets} 包</div></div>
-                <div className="stat"><div className="stat-label">直连流量</div><div className="stat-val">{fmtBytes(status.stats.directBytes)}</div><div className="stat-sub">{status.stats.directPackets} 包</div></div>
-                <div className="stat"><div className="stat-label">NAT 会话</div><div className="stat-val">{status.stats.activeNAT}</div><div className="stat-sub">已识别进程 {status.stats.ownerEntries}</div></div>
-                <div className="stat"><div className="stat-label">GeoIP 缓存</div><div className="stat-val">{status.stats.geoHit + status.stats.geoMiss}</div><div className="stat-sub">命中 {status.stats.geoHit} · 丢弃 {status.stats.dropped}</div></div>
-              </div>
-
-              <div className="section-title">当前策略</div>
-              <div className="policy-summary">
-                <div><span>默认走向</span><strong>{policy.defaultVPN ? 'VPN' : '直连'}</strong></div>
-                <div><span>进程分流</span><strong>{policy.processMode === 'off' ? '关闭' : policy.processMode === 'include' ? `仅 ${(policy.processRules ?? []).length} 个进程走 VPN` : `${(policy.processRules ?? []).length} 个进程直连`}</strong></div>
-                <div><span>国家分流</span><strong>{policy.countryMode === 'off' ? '关闭' : policy.countryMode === 'include' ? `仅 ${(policy.countryRules ?? []).length} 个国家/地区走 VPN` : `${(policy.countryRules ?? []).length} 个国家/地区直连`}</strong></div>
-                <div><span>优先级</span><strong>{policy.processFirst ? '进程优先' : '国家优先'}</strong></div>
-                <div><span>局域网直连</span><strong>{policy.bypassLAN ? '开启' : '关闭'}</strong></div>
-              </div>
-
-              <div className="section-title">GeoIP 查询</div>
-              <div className="row">
-                <input className="input" placeholder="输入 IP，例如 8.8.8.8" value={ipQuery} onChange={(e) => setIpQuery(e.target.value)} />
-                <button className="btn" onClick={() => run(async () => setIpResult(await Svc.GeoIPLookup(ipQuery)))}>查询</button>
-                {ipResult && <span className="mono result">{ipResult}</span>}
-              </div>
-            </>
-          )}
-
-          {tab === 'process' && (
-            <>
-              <div className="section-title">进程分流规则</div>
-              <div className="toolbar">
-                <label>模式</label>
-                <select className="select" value={policy.processMode} onChange={(e) => savePolicy({ ...policy, processMode: e.target.value as RuleMode })}>
-                  <option value={RuleMode.ModeOff}>关闭</option>
-                  <option value={RuleMode.ModeInclude}>仅名单内进程走 VPN（白名单）</option>
-                  <option value={RuleMode.ModeExclude}>名单内进程直连（黑名单）</option>
-                </select>
-                <label className="check"><input type="checkbox" checked={policy.processFirst} onChange={(e) => savePolicy({ ...policy, processFirst: e.target.checked })} /> 进程优先于国家</label>
-                <label className="check"><input type="checkbox" checked={policy.bypassLAN} onChange={(e) => savePolicy({ ...policy, bypassLAN: e.target.checked })} /> 局域网直连</label>
-              </div>
-              <div className="hint">支持完整可执行文件路径、进程名（如 chrome.exe）或以 \ 结尾的目录。规则即时生效，无需重连；已建立的连接需重新发起。</div>
-
-              <div className="panel">
-                <div className="panel-head">已选规则 ({(policy.processRules ?? []).length})</div>
-                <div className="chips">
-                  {(policy.processRules ?? []).length === 0 && <span className="muted">尚未添加进程规则</span>}
-                  {(policy.processRules ?? []).map((r) => (
-                    <span className="chip" key={r}>{r}<button onClick={() => toggleProcess(r)}>×</button></span>
+          <div className="content">
+            {tab === 'overview' && (
+              <>
+                <div className="section-title">分流预设</div>
+                <div className="preset-grid">
+                  {presets.map((p) => (
+                    <button key={p.id} className="preset" onClick={() => run(async () => {
+                      const next = await Svc.ApplyPreset(p.id)
+                      setPolicy(next)
+                      notify(`已应用：${p.name}`)
+                    })}>
+                      <div className="preset-name">{p.name}</div>
+                      <div className="preset-desc">{p.description}</div>
+                    </button>
                   ))}
                 </div>
-                <div className="row">
-                  <input className="input" placeholder="手动添加进程路径或进程名，如 chrome.exe" id="manual-proc" />
-                  <button className="btn" onClick={() => {
-                    const el = document.getElementById('manual-proc') as HTMLInputElement
-                    const v = el.value.trim()
-                    if (v) { toggleProcess(v); el.value = '' }
-                  }}>添加</button>
-                  <button className="btn" onClick={() => savePolicy({ ...policy, processRules: [] })}>清空</button>
-                </div>
-              </div>
 
-              <div className="panel">
-                <div className="panel-head">运行中进程</div>
-                <div className="row">
-                  <input className="input" placeholder="搜索进程名或路径…" value={procQuery} onChange={(e) => setProcQuery(e.target.value)} />
-                  <button className="btn" onClick={() => Svc.GetProcesses().then((p) => setProcesses(p ?? []))}>刷新</button>
+                <div className="section-title">实时流量</div>
+                <div className="stat-grid">
+                  <div className="stat"><div className="stat-label">VPN 流量</div><div className="stat-val">{fmtBytes(status.stats.vpnBytes)}</div><div className="stat-sub">{status.stats.vpnPackets} 包</div></div>
+                  <div className="stat"><div className="stat-label">直连流量</div><div className="stat-val">{fmtBytes(status.stats.directBytes)}</div><div className="stat-sub">{status.stats.directPackets} 包</div></div>
+                  <div className="stat"><div className="stat-label">NAT 会话</div><div className="stat-val">{status.stats.activeNAT}</div><div className="stat-sub">已识别进程 {status.stats.ownerEntries}</div></div>
+                  <div className="stat"><div className="stat-label">GeoIP 缓存</div><div className="stat-val">{status.stats.geoHit + status.stats.geoMiss}</div><div className="stat-sub">命中 {status.stats.geoHit} · 丢弃 {status.stats.dropped}</div></div>
                 </div>
-                <div className="list">
-                  {filteredProcesses.map((p) => {
-                    const checked = (policy.processRules ?? []).some((r) => r.toLowerCase() === p.path.toLowerCase() || r.toLowerCase() === p.name.toLowerCase())
-                    return (
-                      <label className="list-row" key={`${p.pid}-${p.path}`}>
-                        <input type="checkbox" checked={checked} onChange={() => toggleProcess(p.path)} />
-                        <span className="mono proc-name">{p.name}</span>
-                        <span className="mono muted path">{p.path}</span>
+
+                <div className="section-title">当前策略</div>
+                <div className="policy-summary">
+                  <div><span>默认走向</span><strong>{policy.defaultVPN ? 'VPN' : '直连'}</strong></div>
+                  <div><span>进程分流</span><strong>{policy.processMode === 'off' ? '关闭' : policy.processMode === 'include' ? `仅 ${(policy.processRules ?? []).length} 个进程走 VPN` : `${(policy.processRules ?? []).length} 个进程直连`}</strong></div>
+                  <div><span>国家分流</span><strong>{policy.countryMode === 'off' ? '关闭' : policy.countryMode === 'include' ? `仅 ${(policy.countryRules ?? []).length} 个国家/地区走 VPN` : `${(policy.countryRules ?? []).length} 个国家/地区直连`}</strong></div>
+                  <div><span>优先级</span><strong>{policy.processFirst ? '进程优先' : '国家优先'}</strong></div>
+                  <div><span>局域网直连</span><strong>{policy.bypassLAN ? '开启' : '关闭'}</strong></div>
+                </div>
+
+                <div className="section-title">GeoIP 查询</div>
+                <div className="row">
+                  <input className="input" placeholder="输入 IP，例如 8.8.8.8" value={ipQuery} onChange={(e) => setIpQuery(e.target.value)} />
+                  <button className="btn" onClick={() => run(async () => setIpResult(await Svc.GeoIPLookup(ipQuery)))}>查询</button>
+                  {ipResult && <span className="mono result">{ipResult}</span>}
+                </div>
+              </>
+            )}
+
+            {tab === 'process' && (
+              <>
+                <div className="section-title">进程分流规则</div>
+                <div className="toolbar">
+                  <label>模式</label>
+                  <select className="select" value={policy.processMode} onChange={(e) => savePolicy({ ...policy, processMode: e.target.value as RuleMode })}>
+                    <option value={RuleMode.ModeOff}>关闭</option>
+                    <option value={RuleMode.ModeInclude}>仅名单内进程走 VPN（白名单）</option>
+                    <option value={RuleMode.ModeExclude}>名单内进程直连（黑名单）</option>
+                  </select>
+                  <label className="check"><input type="checkbox" checked={policy.processFirst} onChange={(e) => savePolicy({ ...policy, processFirst: e.target.checked })} /> 进程优先于国家</label>
+                  <label className="check"><input type="checkbox" checked={policy.bypassLAN} onChange={(e) => savePolicy({ ...policy, bypassLAN: e.target.checked })} /> 局域网直连</label>
+                </div>
+                <div className="hint">支持完整可执行文件路径、进程名（如 chrome.exe）或以 \ 结尾的目录。规则即时生效，无需重连；已建立的连接需重新发起。</div>
+
+                <div className="panel">
+                  <div className="panel-head">已选规则 ({(policy.processRules ?? []).length})</div>
+                  <div className="chips">
+                    {(policy.processRules ?? []).length === 0 && <span className="muted">尚未添加进程规则</span>}
+                    {(policy.processRules ?? []).map((r) => (
+                      <span className="chip" key={r}>{r}<button onClick={() => toggleProcess(r)}>×</button></span>
+                    ))}
+                  </div>
+                  <div className="row">
+                    <input className="input" placeholder="手动添加进程路径或进程名，如 chrome.exe" id="manual-proc" />
+                    <button className="btn" onClick={() => {
+                      const el = document.getElementById('manual-proc') as HTMLInputElement
+                      const v = el.value.trim()
+                      if (v) { toggleProcess(v); el.value = '' }
+                    }}>添加</button>
+                    <button className="btn" onClick={() => savePolicy({ ...policy, processRules: [] })}>清空</button>
+                  </div>
+                </div>
+
+                <div className="panel">
+                  <div className="panel-head">运行中进程</div>
+                  <div className="row">
+                    <input className="input" placeholder="搜索进程名或路径…" value={procQuery} onChange={(e) => setProcQuery(e.target.value)} />
+                    <button className="btn" onClick={() => Svc.GetProcesses().then((p) => setProcesses(p ?? []))}>刷新</button>
+                  </div>
+                  <div className="list">
+                    {filteredProcesses.map((p) => {
+                      const checked = (policy.processRules ?? []).some((r) => r.toLowerCase() === p.path.toLowerCase() || r.toLowerCase() === p.name.toLowerCase())
+                      return (
+                        <label className="list-row" key={`${p.pid}-${p.path}`}>
+                          <input type="checkbox" checked={checked} onChange={() => toggleProcess(p.path)} />
+                          <span className="mono proc-name">{p.name}</span>
+                          <span className="mono muted path">{p.path}</span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {tab === 'country' && (
+              <>
+                <div className="section-title">国家 / 地区分流（离线 GeoIP 库）</div>
+                <div className="toolbar">
+                  <label>模式</label>
+                  <select className="select" value={policy.countryMode} onChange={(e) => savePolicy({ ...policy, countryMode: e.target.value as RuleMode })}>
+                    <option value={RuleMode.ModeOff}>关闭</option>
+                    <option value={RuleMode.ModeInclude}>仅名单内国家/地区走 VPN</option>
+                    <option value={RuleMode.ModeExclude}>名单内国家/地区直连</option>
+                  </select>
+                  <label className="check"><input type="checkbox" checked={policy.processFirst} onChange={(e) => savePolicy({ ...policy, processFirst: e.target.checked })} /> 进程优先</label>
+                  <button className="btn" onClick={() => savePolicy({ ...policy, countryMode: RuleMode.ModeExclude, countryRules: ['CN', 'HK', 'MO', 'TW'] })}>国内直连预设</button>
+                  <button className="btn" onClick={() => savePolicy({ ...policy, countryRules: [] })}>清空名单</button>
+                </div>
+                <div className="hint">按目标 IP 所属国家/地区分流，规则即时生效。可叠加进程规则实现「指定进程 + 指定国家」组合分流。</div>
+
+                <div className="panel">
+                  <div className="panel-head">已选国家 / 地区 ({selectedCountryNames.length})</div>
+                  <div className="chips">
+                    {selectedCountryNames.length === 0 && <span className="muted">尚未选择国家/地区</span>}
+                    {selectedCountryNames.map((label, i) => (
+                      <span className="chip" key={policy.countryRules?.[i]}>{label}<button onClick={() => toggleCountry(policy.countryRules![i])}>×</button></span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="panel">
+                  <div className="row">
+                    <input className="input" placeholder="搜索国家/地区名称或 ISO 代码…" value={countryQuery} onChange={(e) => setCountryQuery(e.target.value)} />
+                    <button className="btn" onClick={() => savePolicy({ ...policy, countryRules: filteredCountries.map((c) => c.code) })}>全选当前</button>
+                  </div>
+                  <div className="country-grid">
+                    {filteredCountries.map((c) => (
+                      <label className={`country-item ${(policy.countryRules ?? []).includes(c.code) ? 'checked' : ''}`} key={c.code}>
+                        <input type="checkbox" checked={(policy.countryRules ?? []).includes(c.code)} onChange={() => toggleCountry(c.code)} />
+                        <span className="mono code">{c.code}</span>
+                        <span className="cname">{c.name}</span>
                       </label>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {tab === 'config' && (
+              <>
+                <div className="section-title">配置文件</div>
+                <div className="panel">
+                  <div className="panel-head">已保存配置 ({profiles.length})</div>
+                  <div className="row" style={{ marginBottom: 10 }}>
+                    <button className="btn btn-primary" disabled={busy} onClick={importConfigFiles}>导入 .conf 文件…</button>
+                    <span className="hint" style={{ margin: 0 }}>连接状态下也可直接切换配置，隧道会自动重连。</span>
+                  </div>
+                  {profiles.length === 0 && <div className="muted">尚无配置，请导入 AmneziaWG .conf 文件或在下方粘贴配置内容</div>}
+                  {profiles.map((p) => {
+                    const active = status.profile === p.name
+                    return (
+                      <div className="profile-row" key={p.name}>
+                        <div className="mono">
+                          <strong>{p.name}</strong>
+                          {active && <span className="tag-active">当前</span>}
+                          <div className="muted">{p.address} · {p.endpoint}</div>
+                        </div>
+                        <div className="row">
+                          <button className="btn btn-primary" disabled={busy || active} onClick={() => run(async () => {
+                            await Svc.SelectProfile(p.name); await refreshProfiles()
+                          }, `已切换到 ${p.name}`)}>{active ? '使用中' : '切换'}</button>
+                          <button className="btn" onClick={() => loadProfileForEdit(p.name)}>编辑</button>
+                          <button className="btn" onClick={() => exportConfigFile(p.name)}>导出</button>
+                          <button className="btn" disabled={active && status.connected} onClick={() => run(async () => {
+                            await Svc.DeleteProfile(p.name); await refreshProfiles()
+                          }, '已删除')}>删除</button>
+                        </div>
+                      </div>
                     )
                   })}
                 </div>
-              </div>
-            </>
-          )}
 
-          {tab === 'country' && (
-            <>
-              <div className="section-title">国家 / 地区分流（离线 GeoIP 库）</div>
-              <div className="toolbar">
-                <label>模式</label>
-                <select className="select" value={policy.countryMode} onChange={(e) => savePolicy({ ...policy, countryMode: e.target.value as RuleMode })}>
-                  <option value={RuleMode.ModeOff}>关闭</option>
-                  <option value={RuleMode.ModeInclude}>仅名单内国家/地区走 VPN</option>
-                  <option value={RuleMode.ModeExclude}>名单内国家/地区直连</option>
-                </select>
-                <label className="check"><input type="checkbox" checked={policy.processFirst} onChange={(e) => savePolicy({ ...policy, processFirst: e.target.checked })} /> 进程优先</label>
-                <button className="btn" onClick={() => savePolicy({ ...policy, countryMode: RuleMode.ModeExclude, countryRules: ['CN', 'HK', 'MO', 'TW'] })}>国内直连预设</button>
-                <button className="btn" onClick={() => savePolicy({ ...policy, countryRules: [] })}>清空名单</button>
-              </div>
-              <div className="hint">按目标 IP 所属国家/地区分流，规则即时生效。可叠加进程规则实现「指定进程 + 指定国家」组合分流。</div>
-
-              <div className="panel">
-                <div className="panel-head">已选国家 / 地区 ({selectedCountryNames.length})</div>
-                <div className="chips">
-                  {selectedCountryNames.length === 0 && <span className="muted">尚未选择国家/地区</span>}
-                  {selectedCountryNames.map((label, i) => (
-                    <span className="chip" key={policy.countryRules?.[i]}>{label}<button onClick={() => toggleCountry(policy.countryRules![i])}>×</button></span>
-                  ))}
+                <div className="panel">
+                  <div className="panel-head">{editingProfile ? `编辑配置：${editingProfile}` : '粘贴导入 AmneziaWG 配置'}</div>
+                  <div className="row">
+                    <input className="input" placeholder="配置名称，如 myserver" value={newProfileName} onChange={(e) => setNewProfileName(e.target.value)} />
+                    {editingProfile && <button className="btn" onClick={() => { setEditingProfile(''); setNewProfileName(''); setNewProfileText('') }}>取消编辑</button>}
+                  </div>
+                  <textarea
+                    className="textarea"
+                    placeholder={'[Interface]\nPrivateKey = ...\nAddress = 10.8.0.2/32\nJc = 4\n...\n\n[Peer]\nPublicKey = ...\nEndpoint = ...\nAllowedIPs = 0.0.0.0/0'}
+                    value={newProfileText}
+                    onChange={(e) => setNewProfileText(e.target.value)}
+                  />
+                  <button className="btn btn-primary" disabled={!newProfileText.trim()} onClick={() => run(async () => {
+                    await Svc.ImportConfig(newProfileName.trim() || editingProfile || 'profile', newProfileText)
+                    await refreshProfiles()
+                    setEditingProfile('')
+                    setNewProfileText('')
+                  }, '配置已保存并启用')}>保存并启用</button>
                 </div>
-              </div>
 
-              <div className="panel">
-                <div className="row">
-                  <input className="input" placeholder="搜索国家/地区名称或 ISO 代码…" value={countryQuery} onChange={(e) => setCountryQuery(e.target.value)} />
-                  <button className="btn" onClick={() => savePolicy({ ...policy, countryRules: filteredCountries.map((c) => c.code) })}>全选当前</button>
-                </div>
-                <div className="country-grid">
-                  {filteredCountries.map((c) => (
-                    <label className={`country-item ${(policy.countryRules ?? []).includes(c.code) ? 'checked' : ''}`} key={c.code}>
-                      <input type="checkbox" checked={(policy.countryRules ?? []).includes(c.code)} onChange={() => toggleCountry(c.code)} />
-                      <span className="mono code">{c.code}</span>
-                      <span className="cname">{c.name}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            </>
-          )}
-
-          {tab === 'config' && (
-            <>
-              <div className="section-title">配置文件</div>
-              <div className="panel">
-                <div className="panel-head">已保存配置</div>
-                {profiles.length === 0 && <div className="muted">尚无配置，请在下方导入 AmneziaWG .conf 内容</div>}
-                {profiles.map((p) => (
-                  <div className="profile-row" key={p.name}>
-                    <div className="mono"><strong>{p.name}</strong><div className="muted">{p.address} · {p.endpoint}</div></div>
-                    <div className="row">
-                      <button className="btn" disabled={status.connected} onClick={() => run(async () => {
-                        await Svc.SelectProfile(p.name); await refreshProfiles()
-                      }, `已选择 ${p.name}`)}>选择</button>
-                      <button className="btn" disabled={status.connected} onClick={() => run(async () => {
-                        await Svc.DeleteProfile(p.name); await refreshProfiles()
-                      }, '已删除')}>删除</button>
+                <div className="section-title">运行日志</div>
+                <div className="logbox">
+                  {logs.map((l, i) => (
+                    <div key={i} className={`log-line ${l.level}`}>
+                      <span className="mono log-time">{l.time}</span>
+                      <span className="log-level">{l.level}</span>
+                      <span>{l.message}</span>
                     </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="panel">
-                <div className="panel-head">导入 AmneziaWG 配置</div>
-                <div className="row">
-                  <input className="input" placeholder="配置名称，如 myserver" value={newProfileName} onChange={(e) => setNewProfileName(e.target.value)} />
+                  ))}
                 </div>
-                <textarea
-                  className="textarea"
-                  placeholder={'[Interface]\nPrivateKey = ...\nAddress = 10.8.0.2/32\nJc = 4\n...\n\n[Peer]\nPublicKey = ...\nEndpoint = ...\nAllowedIPs = 0.0.0.0/0'}
-                  value={newProfileText}
-                  onChange={(e) => setNewProfileText(e.target.value)}
-                />
-                <button className="btn btn-primary" disabled={!newProfileText.trim()} onClick={() => run(async () => {
-                  await Svc.ImportConfig(newProfileName.trim() || 'profile', newProfileText)
-                  await refreshProfiles()
-                  setNewProfileText('')
-                }, '配置已保存')}>导入并保存</button>
-              </div>
-
-              <div className="section-title">运行日志</div>
-              <div className="logbox">
-                {logs.map((l, i) => (
-                  <div key={i} className={`log-line ${l.level}`}>
-                    <span className="mono log-time">{l.time}</span>
-                    <span className="log-level">{l.level}</span>
-                    <span>{l.message}</span>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-      </main>
+              </>
+            )}
+          </div>
+        </main>
+      </div>
 
       {toast && <div className={`toast ${toast.err ? 'err' : ''}`}>{toast.text}</div>}
     </div>

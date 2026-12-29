@@ -6,14 +6,19 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 //go:embed all:frontend/dist
 var assets embed.FS
 
+//go:embed build/appicon.png
+var appIcon []byte
+
 func init() {
 	application.RegisterEvent[Status]("status")
 	application.RegisterEvent[LogEntry]("log")
+	application.RegisterEvent[bool]("windowMaximized")
 }
 
 func main() {
@@ -21,6 +26,7 @@ func main() {
 	app := application.New(application.Options{
 		Name:        "AmneziaWG Split",
 		Description: "AmneziaWG GUI with process and country split tunneling",
+		Icon:        appIcon,
 		Services: []application.Service{
 			application.NewService(service),
 		},
@@ -40,14 +46,27 @@ func main() {
 		}
 	}()
 
-	app.Window.NewWithOptions(application.WebviewWindowOptions{
+	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title:            "AmneziaWG Split",
 		Width:            1100,
 		Height:           720,
 		MinWidth:         860,
 		MinHeight:        560,
+		Frameless:        true,
 		BackgroundColour: application.NewRGB(15, 18, 26),
 		URL:              "/",
+	})
+	service.win = win
+
+	emitMax := func(max bool) {
+		if service.app != nil {
+			service.app.Event.Emit("windowMaximized", max)
+		}
+	}
+	win.OnWindowEvent(events.Common.WindowMaximise, func(_ *application.WindowEvent) { emitMax(true) })
+	win.OnWindowEvent(events.Common.WindowUnMaximise, func(_ *application.WindowEvent) { emitMax(false) })
+	win.OnWindowEvent(events.Common.WindowClosing, func(_ *application.WindowEvent) {
+		_ = service.Disconnect()
 	})
 
 	if err := app.Run(); err != nil {

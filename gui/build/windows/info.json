@@ -5,11 +5,11 @@
 	"info": {
 		"0409": {
 			"ProductVersion": "0.1.0",
-			"CompanyName": "My Company",
-			"FileDescription": "A AmneziaWGGUI application",
-			"LegalCopyright": "© 2026, My Company",
+			"CompanyName": "AmneziaWG Split",
+			"FileDescription": "AmneziaWG Split - Process and Country Split Tunneling",
+			"LegalCopyright": "© 2026, AmneziaWG Split",
 			"ProductName": "AmneziaWG Split",
-			"Comments": "This is a comment"
+			"Comments": "AmneziaWG Go fork with Wails v3 GUI"
 		}
 	}
 }
