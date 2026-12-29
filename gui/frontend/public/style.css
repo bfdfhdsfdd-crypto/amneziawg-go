@@ -43,10 +43,11 @@ body {
 .window-controls { display: flex; height: 100%; --wails-draggable: no-drag; }
 .win-btn {
   width: 46px; height: 100%; border: 0; background: transparent;
-  color: #a8b4cc; font-size: 15px; cursor: pointer;
+  color: #a8b4cc; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
   --wails-draggable: no-drag;
 }
+.win-btn svg { display: block; }
 .win-btn:hover { background: #232c40; color: #fff; }
 .win-btn.win-close:hover { background: #e81123; color: #fff; }
 .workspace { display: flex; flex: 1; min-height: 0; }
@@ -178,10 +179,12 @@ nav { display: flex; flex-direction: column; gap: 4px; }
 .country-item .code { font-size: 11px; color: var(--accent2); width: 22px; }
 .country-item .cname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+.profile-select { width: 160px; min-width: 120px; flex: none; }
 .profile-row {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
   padding: 9px 0; border-bottom: 1px solid var(--border);
 }
+.profile-row .row { flex-wrap: wrap; }
 .logbox {
   background: #0c1018; border: 1px solid var(--border); border-radius: 8px;
   padding: 10px 12px; max-height: 220px; overflow-y: auto; font-size: 11px;

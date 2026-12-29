@@ -50,6 +50,8 @@ export default function App() {
   const [newProfileName, setNewProfileName] = useState('')
   const [newProfileText, setNewProfileText] = useState('')
   const [editingProfile, setEditingProfile] = useState('')
+  const [renaming, setRenaming] = useState('')
+  const [renameValue, setRenameValue] = useState('')
 
   const notify = useCallback((text: string, err = false) => {
     setToast({ text, err })
@@ -97,6 +99,13 @@ export default function App() {
     })
     return () => { offStatus(); offLog(); offMax() }
   }, [notify])
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      Svc.WindowIsMaximized().then((m) => setMaximized(Boolean(m))).catch(() => {})
+    }, 500)
+    return () => clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     if (tab === 'process') {
@@ -159,6 +168,28 @@ export default function App() {
     setNewProfileText(content)
   })
 
+  const duplicateProfile = (name: string) => run(async () => {
+    let dst = `${name}-copy`
+    let i = 2
+    while (profiles.some((p) => p.name === dst)) dst = `${name}-copy${i++}`
+    await Svc.DuplicateProfile(name, dst)
+    await refreshProfiles()
+    notify(`已复制为 ${dst}`)
+  })
+
+  const commitRename = (oldName: string) => run(async () => {
+    await Svc.RenameProfile(oldName, renameValue)
+    await refreshProfiles()
+    setRenaming('')
+  }, '已重命名')
+
+  const startNewProfile = () => {
+    setEditingProfile('')
+    setNewProfileName('')
+    setNewProfileText('[Interface]\nPrivateKey = \nAddress = 10.8.0.2/32\nDNS = 1.1.1.1\nJc = 4\n\n[Peer]\nPublicKey = \nEndpoint = \nAllowedIPs = 0.0.0.0/0\n')
+    notify('已填入配置模板，请补全密钥与端点后保存')
+  }
+
   const filteredProcesses = useMemo(() => {
     const q = procQuery.trim().toLowerCase()
     if (!q) return processes.slice(0, 120)
@@ -189,11 +220,25 @@ export default function App() {
           <span className="titlebar-sub">— 进程 · 国家分流</span>
         </div>
         <div className="window-controls" onDoubleClick={(e) => e.stopPropagation()}>
-          <button className="win-btn" title="最小化" onClick={() => Svc.WindowMinimize()}>&#x2212;</button>
-          <button className="win-btn" title={maximized ? '还原' : '最大化'} onClick={() => Svc.WindowToggleMaximize()}>
-            {maximized ? '&#x2752;' : '&#x25A1;'}
+          <button className="win-btn" title="最小化" aria-label="最小化" onClick={() => Svc.WindowMinimize()}>
+            <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2 6h8" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" fill="none" /></svg>
           </button>
-          <button className="win-btn win-close" title="关闭" onClick={() => Svc.WindowClose()}>&#x00D7;</button>
+          <button className="win-btn" title={maximized ? '还原' : '最大化'} aria-label={maximized ? '还原' : '最大化'} onClick={() => Svc.WindowToggleMaximize()}>
+            {maximized ? (
+              <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.1">
+                <rect x="3.5" y="0.8" width="7.2" height="7.2" rx="0.6" />
+                <path d="M0.8 3.5h7.2v7.2H0.8z" fill="#0c1018" />
+                <path d="M0.8 3.5h7.2v7.2H0.8z" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.2">
+                <rect x="1.2" y="1.2" width="9.6" height="9.6" rx="0.6" />
+              </svg>
+            )}
+          </button>
+          <button className="win-btn win-close" title="关闭" aria-label="关闭" onClick={() => Svc.WindowClose()}>
+            <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" fill="none" /></svg>
+          </button>
         </div>
       </div>
 
@@ -239,7 +284,26 @@ export default function App() {
               {status.connected && <span className="mono muted">{status.interface} · {status.tunnelIP} · {fmtUptime(status.uptime)}</span>}
             </div>
             <div className="topbar-right">
-              {status.profile && <span className="chip-plain mono">{status.profile}</span>}
+              <select
+                className="select profile-select mono"
+                aria-label="切换配置"
+                title="切换配置（连接状态下自动重连）"
+                value={status.profile}
+                disabled={busy || profiles.length === 0}
+                onChange={(e) => {
+                  const name = e.target.value
+                  if (!name) return
+                  run(async () => {
+                    await Svc.SelectProfile(name)
+                    await refreshProfiles()
+                  }, `已切换到 ${name}`)
+                }}
+              >
+                {!status.profile && <option value="">未选择配置</option>}
+                {profiles.map((p) => (
+                  <option key={p.name} value={p.name}>{p.name}</option>
+                ))}
+              </select>
               <button
                 className={`btn ${status.connected ? 'btn-danger' : 'btn-primary'}`}
                 disabled={busy || (!status.connected && !status.profile)}
@@ -403,28 +467,41 @@ export default function App() {
                   <div className="panel-head">已保存配置 ({profiles.length})</div>
                   <div className="row" style={{ marginBottom: 10 }}>
                     <button className="btn btn-primary" disabled={busy} onClick={importConfigFiles}>导入 .conf 文件…</button>
-                    <span className="hint" style={{ margin: 0 }}>连接状态下也可直接切换配置，隧道会自动重连。</span>
+                    <button className="btn" onClick={startNewProfile}>新建配置</button>
+                    <span className="hint" style={{ margin: 0 }}>支持多配置保存与即时切换；连接状态下切换会自动重连隧道。</span>
                   </div>
                   {profiles.length === 0 && <div className="muted">尚无配置，请导入 AmneziaWG .conf 文件或在下方粘贴配置内容</div>}
                   {profiles.map((p) => {
                     const active = status.profile === p.name
                     return (
                       <div className="profile-row" key={p.name}>
-                        <div className="mono">
-                          <strong>{p.name}</strong>
-                          {active && <span className="tag-active">当前</span>}
-                          <div className="muted">{p.address} · {p.endpoint}</div>
-                        </div>
-                        <div className="row">
-                          <button className="btn btn-primary" disabled={busy || active} onClick={() => run(async () => {
-                            await Svc.SelectProfile(p.name); await refreshProfiles()
-                          }, `已切换到 ${p.name}`)}>{active ? '使用中' : '切换'}</button>
-                          <button className="btn" onClick={() => loadProfileForEdit(p.name)}>编辑</button>
-                          <button className="btn" onClick={() => exportConfigFile(p.name)}>导出</button>
-                          <button className="btn" disabled={active && status.connected} onClick={() => run(async () => {
-                            await Svc.DeleteProfile(p.name); await refreshProfiles()
-                          }, '已删除')}>删除</button>
-                        </div>
+                        {renaming === p.name ? (
+                          <div className="row" style={{ flex: 1 }}>
+                            <input className="input" value={renameValue} onChange={(e) => setRenameValue(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') commitRename(p.name) }} autoFocus />
+                            <button className="btn btn-primary" onClick={() => commitRename(p.name)}>确定</button>
+                            <button className="btn" onClick={() => setRenaming('')}>取消</button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="mono">
+                              <strong>{p.name}</strong>
+                              {active && <span className="tag-active">当前</span>}
+                              <div className="muted">{p.address} · {p.endpoint}{p.modified ? ` · ${p.modified}` : ''}</div>
+                            </div>
+                            <div className="row">
+                              <button className="btn btn-primary" disabled={busy || active} onClick={() => run(async () => {
+                                await Svc.SelectProfile(p.name); await refreshProfiles()
+                              }, `已切换到 ${p.name}`)}>{active ? '使用中' : '切换'}</button>
+                              <button className="btn" onClick={() => { setRenaming(p.name); setRenameValue(p.name) }}>重命名</button>
+                              <button className="btn" onClick={() => duplicateProfile(p.name)}>复制</button>
+                              <button className="btn" onClick={() => loadProfileForEdit(p.name)}>编辑</button>
+                              <button className="btn" onClick={() => exportConfigFile(p.name)}>导出</button>
+                              <button className="btn" disabled={active && status.connected} onClick={() => run(async () => {
+                                await Svc.DeleteProfile(p.name); await refreshProfiles()
+                              }, '已删除')}>删除</button>
+                            </div>
+                          </>
+                        )}
                       </div>
                     )
                   })}

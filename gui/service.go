@@ -46,6 +46,7 @@ type ProfileInfo struct {
 	Name     string `json:"name"`
 	Endpoint string `json:"endpoint"`
 	Address  string `json:"address"`
+	Modified string `json:"modified"`
 }
 
 // ProcessInfo describes an executable available for process split rules.
@@ -338,7 +339,11 @@ func (s *AppService) ListProfiles() []ProfileInfo {
 		if len(cfg.Interface.Address) > 0 {
 			addr = cfg.Interface.Address[0].String()
 		}
-		out = append(out, ProfileInfo{Name: name, Endpoint: ep, Address: addr})
+		mod := ""
+		if info, err := e.Info(); err == nil {
+			mod = info.ModTime().Format("2006-01-02 15:04")
+		}
+		out = append(out, ProfileInfo{Name: name, Endpoint: ep, Address: addr, Modified: mod})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -492,6 +497,72 @@ func (s *AppService) DeleteProfile(name string) error {
 		_ = s.saveSettings()
 	}
 	s.log("info", "已删除配置: "+name)
+	s.emitStatus()
+	return nil
+}
+
+// RenameProfile renames a saved configuration.
+func (s *AppService) RenameProfile(oldName, newName string) error {
+	newName = sanitizeProfileName(newName)
+	if newName == oldName {
+		return nil
+	}
+	oldPath, err := s.profilePath(oldName)
+	if err != nil {
+		return err
+	}
+	newPath, err := s.profilePath(newName)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(newPath); err == nil {
+		return fmt.Errorf("配置 %s 已存在", newName)
+	}
+	if err := os.Rename(oldPath, newPath); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	active := s.settings.Profile == oldName
+	if active {
+		s.settings.Profile = newName
+	}
+	s.mu.Unlock()
+	if active {
+		_ = s.saveSettings()
+	}
+	s.log("info", "已重命名配置: "+oldName+" -> "+newName)
+	s.emitStatus()
+	return nil
+}
+
+// DuplicateProfile copies a saved configuration under a new name.
+func (s *AppService) DuplicateProfile(srcName, dstName string) error {
+	dstName = sanitizeProfileName(dstName)
+	if dstName == srcName {
+		return fmt.Errorf("新名称不能与原名称相同")
+	}
+	srcPath, err := s.profilePath(srcName)
+	if err != nil {
+		return err
+	}
+	dstPath, err := s.profilePath(dstName)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(dstPath); err == nil {
+		return fmt.Errorf("配置 %s 已存在", dstName)
+	}
+	b, err := os.ReadFile(srcPath)
+	if err != nil {
+		return err
+	}
+	if _, err := tunnel.ParseConfig(string(b)); err != nil {
+		return fmt.Errorf("配置校验失败: %w", err)
+	}
+	if err := os.WriteFile(dstPath, b, 0600); err != nil {
+		return err
+	}
+	s.log("info", "已复制配置: "+srcName+" -> "+dstName)
 	s.emitStatus()
 	return nil
 }

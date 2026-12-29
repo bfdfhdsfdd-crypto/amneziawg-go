@@ -116,4 +116,21 @@ func TestImportExportConfigFile(t *testing.T) {
 	if err != nil || content != testConf {
 		t.Fatalf("GetProfileContent mismatch: %v", err)
 	}
+	if err := s.DuplicateProfile(name, "server-one-copy"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.DeleteProfile("server-one-copy")
+	if err := s.RenameProfile("server-one-copy", "server-one-renamed"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.DeleteProfile("server-one-renamed")
+	found := false
+	for _, p := range s.ListProfiles() {
+		if p.Name == "server-one-renamed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("renamed profile not listed")
+	}
 }
