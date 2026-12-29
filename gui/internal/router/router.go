@@ -1,0 +1,430 @@
+//go:build windows
+
+package router
+
+import (
+	"fmt"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/geoip"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/iphlp"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/packet"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/rawsock"
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/wfp"
+)
+
+const (
+	NATPortStart        = 45000
+	NATPortEnd          = 45999
+	TunnelMetric        = 5
+	EndpointRouteMetric = 1
+	natTimeout          = 90 * time.Second
+)
+
+// Stats holds live traffic counters.
+type Stats struct {
+	VPNPackets    uint64 `json:"vpnPackets"`
+	VPNBytes      uint64 `json:"vpnBytes"`
+	DirectPackets uint64 `json:"directPackets"`
+	DirectBytes   uint64 `json:"directBytes"`
+	Dropped       uint64 `json:"dropped"`
+	ActiveNAT     int    `json:"activeNAT"`
+	OwnerEntries  int    `json:"ownerEntries"`
+	GeoHit        uint64 `json:"geoHit"`
+	GeoMiss       uint64 `json:"geoMiss"`
+}
+
+type natEntry struct {
+	srcIP   netip.Addr
+	srcPort uint16
+	dstIP   netip.Addr
+	dstPort uint16
+	extPort uint16
+	proto   uint8
+	last    time.Time
+}
+
+// Router wraps the WinTun device and splits outbound packets between the
+// AmneziaWG tunnel and a driverless raw-socket NAT44 direct path.
+type Router struct {
+	inner      tun.Device
+	tunIP      netip.Addr
+	ifaceIndex uint32
+	physical   iphlp.Adapter
+	physicalGW netip.Addr
+	endpoints  map[netip.Addr]bool
+	policy     atomic.Pointer[Policy]
+	raw        *rawsock.Socket
+	wfp        *wfp.Guard
+	owners     atomic.Value // map[string]string
+	natMu      sync.Mutex
+	natOut     map[string]*natEntry
+	natIn      map[string]*natEntry
+	portCursor uint16
+	writeMu    sync.Mutex
+	closed     atomic.Bool
+	wg         sync.WaitGroup
+	stop       chan struct{}
+
+	vpnPackets, vpnBytes       atomic.Uint64
+	directPackets, directBytes atomic.Uint64
+	dropped                    atomic.Uint64
+}
+
+// New creates a router around an existing WinTun device.
+// It discovers the physical uplink, opens the raw direct socket, and installs
+// WFP stack-reply suppression. Call ApplyRoutes after device.NewDevice/Up.
+func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []netip.Addr, pol Policy) (*Router, error) {
+	phys, gw, err := iphlp.DefaultRoute()
+	if err != nil {
+		return nil, fmt.Errorf("discover physical default route: %w", err)
+	}
+	if !phys.IPv4.IsValid() {
+		return nil, fmt.Errorf("physical adapter has no IPv4 address")
+	}
+	raw, err := rawsock.Open(phys.IPv4)
+	if err != nil {
+		return nil, err
+	}
+	guard, err := wfp.Install(NATPortStart, NATPortEnd)
+	if err != nil {
+		raw.Close()
+		return nil, fmt.Errorf("install WFP guard: %w", err)
+	}
+	r := &Router{
+		inner:      inner,
+		tunIP:      tunIP,
+		ifaceIndex: ifaceIndex,
+		physical:   phys,
+		physicalGW: gw,
+		endpoints:  make(map[netip.Addr]bool, len(endpoints)),
+		raw:        raw,
+		wfp:        guard,
+		natOut:     make(map[string]*natEntry),
+		natIn:      make(map[string]*natEntry),
+		portCursor: NATPortStart,
+		stop:       make(chan struct{}),
+	}
+	for _, ep := range endpoints {
+		r.endpoints[ep.Unmap()] = true
+	}
+	r.policy.Store(&pol)
+	r.owners.Store(map[string]string{})
+	r.refreshOwners()
+	r.wg.Add(2)
+	go r.ownerLoop()
+	go r.recvLoop()
+	return r, nil
+}
+
+// ApplyRoutes assigns the tunnel IP and installs routes:
+// default via WinTun, and /32 host routes to AmneziaWG endpoints via physical gateway.
+func (r *Router) ApplyRoutes() error {
+	_ = iphlp.DeleteIPAddress(r.ifaceIndex, r.tunIP)
+	if err := iphlp.AddIPAddress(r.ifaceIndex, netip.PrefixFrom(r.tunIP, 32)); err != nil {
+		return fmt.Errorf("assign tunnel IP: %w", err)
+	}
+	zero := netip.IPv4Unspecified()
+	if err := iphlp.AddRoute(r.ifaceIndex, netip.PrefixFrom(zero, 0), zero, TunnelMetric); err != nil {
+		return fmt.Errorf("add tunnel default route: %w", err)
+	}
+	for ep := range r.endpoints {
+		_ = iphlp.DeleteRoute(r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric)
+		if err := iphlp.AddRoute(r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric); err != nil {
+			return fmt.Errorf("add endpoint route %s: %w", ep, err)
+		}
+	}
+	return nil
+}
+
+// ClearRoutes reverts routes added by ApplyRoutes.
+func (r *Router) ClearRoutes() {
+	zero := netip.IPv4Unspecified()
+	_ = iphlp.DeleteRoute(r.ifaceIndex, netip.PrefixFrom(zero, 0), zero, TunnelMetric)
+	for ep := range r.endpoints {
+		_ = iphlp.DeleteRoute(r.physical.Index, netip.PrefixFrom(ep, 32), r.physicalGW, EndpointRouteMetric)
+	}
+	_ = iphlp.DeleteIPAddress(r.ifaceIndex, r.tunIP)
+}
+
+// SetPolicy atomically replaces the active routing policy.
+func (r *Router) SetPolicy(p Policy) {
+	r.policy.Store(&p)
+}
+
+// Policy returns the active routing policy.
+func (r *Router) Policy() Policy {
+	return *r.policy.Load()
+}
+
+// Stats returns live counters.
+func (r *Router) Stats() Stats {
+	r.natMu.Lock()
+	active := len(r.natOut)
+	r.natMu.Unlock()
+	owners, _ := r.owners.Load().(map[string]string)
+	hit, miss := geoStats()
+	return Stats{
+		VPNPackets:    r.vpnPackets.Load(),
+		VPNBytes:      r.vpnBytes.Load(),
+		DirectPackets: r.directPackets.Load(),
+		DirectBytes:   r.directBytes.Load(),
+		Dropped:       r.dropped.Load(),
+		ActiveNAT:     active,
+		OwnerEntries:  len(owners),
+		GeoHit:        hit,
+		GeoMiss:       miss,
+	}
+}
+
+func geoStats() (uint64, uint64) {
+	return geoip.Stats()
+}
+
+// --- tun.Device implementation ---
+
+func (r *Router) File() *os.File { return nil }
+
+func (r *Router) MTU() (int, error) { return r.inner.MTU() }
+
+func (r *Router) Name() (string, error) { return r.inner.Name() }
+
+func (r *Router) Events() <-chan tun.Event { return r.inner.Events() }
+
+func (r *Router) BatchSize() int { return 1 }
+
+func (r *Router) Write(bufs [][]byte, offset int) (int, error) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	return r.inner.Write(bufs, offset)
+}
+
+func (r *Router) Close() error {
+	if !r.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	close(r.stop)
+	r.wg.Wait()
+	_ = r.wfp.Close()
+	return r.raw.Close()
+}
+
+// Read implements the outbound packet path: packets classified as DIRECT are
+// sent through the raw NAT socket and consumed; VPN packets are returned to
+// amneziawg-go for encryption.
+func (r *Router) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	buf := bufs[0]
+	for {
+		if r.closed.Load() {
+			return 0, os.ErrClosed
+		}
+		n, err := r.inner.Read(bufs, sizes, offset)
+		if err != nil || n == 0 {
+			return n, err
+		}
+		pkt := buf[offset : offset+sizes[0]]
+		flow, ihl, err := packet.Parse(pkt)
+		if err != nil || !flow.IsIPv4 {
+			r.vpnPackets.Add(1)
+			r.vpnBytes.Add(uint64(len(pkt)))
+			return 1, nil
+		}
+		proc := r.ownerOf(flow)
+		pol := *r.policy.Load()
+		if pol.Decide(flow.Dst, proc, r.endpoints[flow.Dst]) {
+			r.vpnPackets.Add(1)
+			r.vpnBytes.Add(uint64(len(pkt)))
+			return 1, nil
+		}
+		if err := r.sendDirect(pkt, flow, ihl); err == nil {
+			r.directPackets.Add(1)
+			r.directBytes.Add(uint64(len(pkt)))
+		} else {
+			r.dropped.Add(1)
+		}
+	}
+}
+
+func (r *Router) ownerOf(f packet.Flow) string {
+	owners, _ := r.owners.Load().(map[string]string)
+	return owners[r.ownerKey(f)]
+}
+
+func (r *Router) ownerKey(f packet.Flow) string {
+	switch f.Proto {
+	case packet.ProtoTCP:
+		return fmt.Sprintf("tcp:%s:%d:%s:%d", f.Src, f.SrcPort, f.Dst, f.DstPort)
+	case packet.ProtoUDP:
+		return fmt.Sprintf("udp:%s:%d", f.Src, f.SrcPort)
+	}
+	return ""
+}
+
+func (r *Router) refreshOwners() {
+	m, err := iphlp.SocketOwners()
+	if err != nil {
+		return
+	}
+	r.owners.Store(m)
+}
+
+func (r *Router) ownerLoop() {
+	defer r.wg.Done()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	cleanup := time.NewTicker(10 * time.Second)
+	defer cleanup.Stop()
+	for {
+		select {
+		case <-r.stop:
+			return
+		case <-ticker.C:
+			r.refreshOwners()
+		case <-cleanup.C:
+			r.expireNAT()
+		}
+	}
+}
+
+func (r *Router) allocPort() uint16 {
+	r.natMu.Lock()
+	defer r.natMu.Unlock()
+	for i := 0; i < NATPortEnd-NATPortStart+1; i++ {
+		port := r.portCursor
+		r.portCursor++
+		if r.portCursor >= NATPortEnd {
+			r.portCursor = NATPortStart
+		}
+		used := false
+		for _, e := range r.natIn {
+			if e.extPort == port {
+				used = true
+				break
+			}
+		}
+		if !used {
+			return port
+		}
+	}
+	return 0
+}
+
+func natOutKey(f packet.Flow) string {
+	return fmt.Sprintf("%d:%s:%d:%s:%d", f.Proto, f.Src, f.SrcPort, f.Dst, f.DstPort)
+}
+
+func natInKey(proto uint8, remote netip.Addr, remotePort, extPort uint16) string {
+	return fmt.Sprintf("%d:%s:%d:%d", proto, remote, remotePort, extPort)
+}
+
+func (r *Router) sendDirect(pkt []byte, f packet.Flow, ihl int) error {
+	// Only TCP/UDP/ICMP can be NATed; drop others (e.g. ESP, GRE).
+	if f.Proto != packet.ProtoTCP && f.Proto != packet.ProtoUDP && f.Proto != packet.ProtoICMP {
+		return fmt.Errorf("unsupported direct protocol %d", f.Proto)
+	}
+	// Prevent ARP-like loops: never NAT packets whose source is already the physical IP.
+	if f.Src == r.physical.IPv4 {
+		return nil
+	}
+	outKey := natOutKey(f)
+	r.natMu.Lock()
+	e, ok := r.natOut[outKey]
+	if ok {
+		e.last = time.Now()
+		ext := e.extPort
+		r.natMu.Unlock()
+		if err := packet.RewriteIPv4SrcNAT(pkt, r.physical.IPv4, ext); err != nil {
+			return err
+		}
+		return r.raw.Send(pkt)
+	}
+	r.natMu.Unlock()
+
+	ext := r.allocPort()
+	if ext == 0 {
+		return fmt.Errorf("NAT port pool exhausted")
+	}
+	r.natMu.Lock()
+	// Re-check in case another goroutine created the mapping concurrently.
+	if e, ok = r.natOut[outKey]; ok {
+		e.last = time.Now()
+		ext = e.extPort
+	} else {
+		e = &natEntry{
+			srcIP: f.Src, srcPort: f.SrcPort,
+			dstIP: f.Dst, dstPort: f.DstPort,
+			extPort: ext, proto: f.Proto, last: time.Now(),
+		}
+		r.natOut[outKey] = e
+		r.natIn[natInKey(f.Proto, f.Dst, f.DstPort, ext)] = e
+	}
+	r.natMu.Unlock()
+
+	if err := packet.RewriteIPv4SrcNAT(pkt, r.physical.IPv4, ext); err != nil {
+		return err
+	}
+	return r.raw.Send(pkt)
+}
+
+func (r *Router) recvLoop() {
+	defer r.wg.Done()
+	for {
+		pkt, err := r.raw.Recv()
+		if err != nil {
+			if r.closed.Load() {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		if len(pkt) < 20 || pkt[0]>>4 != 4 {
+			continue
+		}
+		f, _, err := packet.Parse(pkt)
+		if err != nil || f.Dst != r.physical.IPv4 {
+			continue
+		}
+		var extPort, origPort uint16
+		switch f.Proto {
+		case packet.ProtoTCP, packet.ProtoUDP:
+			extPort = f.DstPort
+		case packet.ProtoICMP:
+			extPort = f.DstPort // ICMP identifier
+		default:
+			continue
+		}
+		inKey := natInKey(f.Proto, f.Src, f.SrcPort, extPort)
+		r.natMu.Lock()
+		e, ok := r.natIn[inKey]
+		if !ok {
+			r.natMu.Unlock()
+			continue
+		}
+		e.last = time.Now()
+		origPort = e.srcPort
+		origIP := e.srcIP
+		r.natMu.Unlock()
+
+		if err := packet.RewriteIPv4DstNAT(pkt, origIP, origPort); err != nil {
+			continue
+		}
+		_, _ = r.Write([][]byte{pkt}, 0)
+	}
+}
+
+func (r *Router) expireNAT() {
+	cutoff := time.Now().Add(-natTimeout)
+	r.natMu.Lock()
+	defer r.natMu.Unlock()
+	for k, e := range r.natOut {
+		if e.last.Before(cutoff) {
+			delete(r.natOut, k)
+			delete(r.natIn, natInKey(e.proto, e.dstIP, e.dstPort, e.extPort))
+		}
+	}
+}
