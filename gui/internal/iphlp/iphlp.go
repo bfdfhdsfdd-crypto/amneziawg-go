@@ -36,6 +36,7 @@ var (
 	iphlpapi                   = windows.NewLazySystemDLL("iphlpapi.dll")
 	procLuidToIndex            = iphlpapi.NewProc("ConvertInterfaceLuidToIndex")
 	procIndexToLuid            = iphlpapi.NewProc("ConvertInterfaceIndexToLuid")
+	procSetIpInterfaceEntry    = iphlpapi.NewProc("SetIpInterfaceEntry")
 	procCreateIpForwardEntry2  = iphlpapi.NewProc("CreateIpForwardEntry2")
 	procDeleteIpForwardEntry2  = iphlpapi.NewProc("DeleteIpForwardEntry2")
 	procInitUnicastIPAddress   = iphlpapi.NewProc("InitializeUnicastIpAddressEntry")
@@ -393,6 +394,79 @@ func DeleteIPAddress(luid uint64, ifaceIndex uint32, ip netip.Addr) error {
 		return fmt.Errorf("DeleteUnicastIpAddressEntry(%s, iface=%d, luid=0x%x) = %w", ip, ifaceIndex, luid, syscall.Errno(r))
 	}
 	return nil
+}
+
+// InterfaceMetric returns the IPv4 interface metric (effective route metric adds this value).
+func InterfaceMetric(luid uint64, ifaceIndex uint32) (uint32, error) {
+	var row windows.MibIpInterfaceRow
+	row.Family = afInet
+	row.InterfaceLuid = resolveLUID(luid, ifaceIndex)
+	row.InterfaceIndex = ifaceIndex
+	if err := windows.GetIpInterfaceEntry(&row); err != nil {
+		return 0, fmt.Errorf("GetIpInterfaceEntry(iface=%d) = %w", ifaceIndex, err)
+	}
+	return row.Metric, nil
+}
+
+// SetInterfaceMetric disables automatic metrics and pins the IPv4 interface metric.
+// Windows ranks routes by (route metric + interface metric), so the WinTun
+// adapter must own a lower metric than the physical uplink for its default
+// route to win.
+func SetInterfaceMetric(luid uint64, ifaceIndex uint32, metric uint32) error {
+	var row windows.MibIpInterfaceRow
+	row.Family = afInet
+	row.InterfaceLuid = resolveLUID(luid, ifaceIndex)
+	row.InterfaceIndex = ifaceIndex
+	if err := windows.GetIpInterfaceEntry(&row); err != nil {
+		return fmt.Errorf("GetIpInterfaceEntry(iface=%d) = %w", ifaceIndex, err)
+	}
+	row.UseAutomaticMetric = 0
+	row.Metric = metric
+	r, _, _ := procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
+	if r != 0 {
+		return fmt.Errorf("SetIpInterfaceEntry(iface=%d, metric=%d) = %w", ifaceIndex, metric, syscall.Errno(r))
+	}
+	return nil
+}
+
+// BestDefaultRoute returns the interface index owning the winning IPv4 default
+// route (lowest effective metric = route metric + interface metric) and that
+// effective metric.
+func BestDefaultRoute() (uint32, uint32, error) {
+	var table *windows.MibIpForwardTable2
+	if err := windows.GetIpForwardTable2(afInet, &table); err != nil {
+		return 0, 0, err
+	}
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+	metricCache := map[uint32]uint32{}
+	bestIdx := uint32(0)
+	bestEff := ^uint32(0)
+	for i := range table.Rows() {
+		row := &table.Rows()[i]
+		if row.DestinationPrefix.PrefixLength != 0 {
+			continue
+		}
+		ip, ok := sockaddrToAddr(row.DestinationPrefix.Prefix)
+		if !ok || !ip.IsUnspecified() {
+			continue
+		}
+		im, ok := metricCache[row.InterfaceIndex]
+		if !ok {
+			if v, err := InterfaceMetric(row.InterfaceLuid, row.InterfaceIndex); err == nil {
+				im = v
+			}
+			metricCache[row.InterfaceIndex] = im
+		}
+		eff := row.Metric + im
+		if eff < bestEff {
+			bestEff = eff
+			bestIdx = row.InterfaceIndex
+		}
+	}
+	if bestIdx == 0 {
+		return 0, 0, fmt.Errorf("no IPv4 default route")
+	}
+	return bestIdx, bestEff, nil
 }
 
 // --- Socket ownership ---

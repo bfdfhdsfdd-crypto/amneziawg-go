@@ -35,6 +35,20 @@ type Status struct {
 	Stats     router.Stats  `json:"stats"`
 	Uptime    int64         `json:"uptime"`
 	LastError string        `json:"lastError"`
+
+	InterfaceIndex        uint32            `json:"interfaceIndex"`
+	InterfaceMetric       uint32            `json:"interfaceMetric"`
+	PhysicalName          string            `json:"physicalName"`
+	PhysicalIP            string            `json:"physicalIP"`
+	PhysicalGateway       string            `json:"physicalGateway"`
+	PhysicalMetric        uint32            `json:"physicalMetric"`
+	DefaultRouteOK        bool              `json:"defaultRouteOK"`
+	DefaultRouteEffective uint32            `json:"defaultRouteEffective"`
+	HandshakeSec          int64             `json:"handshakeSec"`
+	HandshakeAge          int64             `json:"handshakeAge"`
+	RxBytes               uint64            `json:"rxBytes"`
+	TxBytes               uint64            `json:"txBytes"`
+	Decisions             []router.Decision `json:"decisions"`
 }
 
 // LogEntry is a timestamped log line.
@@ -302,6 +316,25 @@ func (s *AppService) Status() Status {
 		for _, ip := range ips {
 			st.Endpoints = append(st.Endpoints, ip.String())
 		}
+		link := s.session.Router.LinkInfo()
+		st.InterfaceIndex = link.InterfaceIndex
+		st.InterfaceMetric = link.InterfaceMetric
+		st.PhysicalName = link.PhysicalName
+		st.PhysicalIP = link.PhysicalIP
+		st.PhysicalGateway = link.PhysicalGateway
+		st.PhysicalMetric = link.PhysicalMetric
+		st.DefaultRouteOK = link.DefaultRouteOK
+		st.DefaultRouteEffective = link.DefaultRouteEffective
+		hs, rx, tx := s.session.TunnelStats()
+		st.HandshakeSec = hs
+		st.RxBytes = rx
+		st.TxBytes = tx
+		if hs > 0 {
+			st.HandshakeAge = time.Now().Unix() - hs
+		} else {
+			st.HandshakeAge = -1
+		}
+		st.Decisions = s.session.Router.RecentDecisions()
 	}
 	return st
 }

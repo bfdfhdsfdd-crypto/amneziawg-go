@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -34,6 +35,15 @@ type Session struct {
 	uapi   net.Listener
 	once   sync.Once
 	stopCh chan struct{}
+
+	hsSec   atomic.Int64
+	rxBytes atomic.Uint64
+	txBytes atomic.Uint64
+}
+
+// TunnelStats returns the last handshake unix time (0 if none), device rx and tx bytes.
+func (s *Session) TunnelStats() (hsSec int64, rx, tx uint64) {
+	return s.hsSec.Load(), s.rxBytes.Load(), s.txBytes.Load()
 }
 
 var (
@@ -233,6 +243,11 @@ func (s *Session) monitorHandshake(logf LogFunc) {
 					tx += n
 				}
 			}
+			if hsSec > 0 {
+				s.hsSec.Store(int64(hsSec))
+			}
+			s.rxBytes.Store(rx)
+			s.txBytes.Store(tx)
 			if !handshook && hsSec > 0 {
 				handshook = true
 				logf("info", fmt.Sprintf("握手成功！WireGuard 加密通道已建立 (累计接收 %s / 发送 %s)", fmtBytesHuman(rx), fmtBytesHuman(tx)))

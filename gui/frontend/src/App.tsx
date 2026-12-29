@@ -15,6 +15,9 @@ const emptyStatus: Status = {
   stats: { vpnPackets: 0, vpnBytes: 0, directPackets: 0, directBytes: 0,
     dropped: 0, activeNAT: 0, ownerEntries: 0, geoHit: 0, geoMiss: 0 },
   uptime: 0, lastError: '',
+  interfaceIndex: 0, interfaceMetric: 0, physicalName: '', physicalIP: '', physicalGateway: '',
+  physicalMetric: 0, defaultRouteOK: false, defaultRouteEffective: 0,
+  handshakeSec: 0, handshakeAge: -1, rxBytes: 0, txBytes: 0, decisions: [],
 }
 
 function sameStrList(a: string[] | undefined | null, b: string[] | undefined | null, lower = false): boolean {
@@ -50,6 +53,18 @@ function fmtUptime(sec: number): string {
   return `${h > 0 ? h + 'h ' : ''}${m}m ${s}s`
 }
 
+function fmtSpeed(n: number): string {
+  if (n < 1024) return `${n} B/s`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB/s`
+  return `${(n / 1024 ** 2).toFixed(2)} MB/s`
+}
+
+function baseName(p: string): string {
+  if (!p) return ''
+  const parts = p.split(/[\\/]/)
+  return parts[parts.length - 1] || p
+}
+
 export default function App() {
   const [tab, setTab] = useState<Tab>('overview')
   const [status, setStatus] = useState<Status>(emptyStatus)
@@ -72,6 +87,24 @@ export default function App() {
   const [editingProfile, setEditingProfile] = useState('')
   const [renaming, setRenaming] = useState('')
   const [renameValue, setRenameValue] = useState('')
+  const [rate, setRate] = useState({ rx: 0, tx: 0 })
+  const rateRef = useRef<{ t: number; rx: number; tx: number } | null>(null)
+
+  useEffect(() => {
+    const now = Date.now()
+    const prev = rateRef.current
+    if (status.connected && prev && now > prev.t) {
+      const dt = Math.max(0.2, (now - prev.t) / 1000)
+      setRate({
+        rx: Math.max(0, Math.round((status.rxBytes - prev.rx) / dt)),
+        tx: Math.max(0, Math.round((status.txBytes - prev.tx) / dt)),
+      })
+    } else if (!status.connected) {
+      rateRef.current = null
+      setRate({ rx: 0, tx: 0 })
+    }
+    rateRef.current = status.connected ? { t: now, rx: status.rxBytes, tx: status.txBytes } : null
+  }, [status])
 
   const notify = useCallback((text: string, err = false) => {
     setToast({ text, err })
@@ -322,7 +355,13 @@ export default function App() {
             <div className="topbar-left">
               <span className={`status-dot ${status.connected ? 'on' : ''}`} />
               <span className="status-text">{status.connected ? '已连接' : '未连接'}</span>
-              {status.connected && <span className="mono muted">{status.interface} · {status.tunnelIP} · {fmtUptime(status.uptime)}</span>}
+              {status.connected && (
+                <span className="mono muted">
+                  {status.interface} · {status.tunnelIP} · {fmtUptime(status.uptime)}
+                  {status.handshakeAge >= 0 ? ` · 握手 ${status.handshakeAge}s 前` : ' · 等待握手'}
+                  {status.defaultRouteOK ? '' : ' · ⚠ 默认路由未接管'}
+                </span>
+              )}
             </div>
             <div className="topbar-right">
               <select
@@ -392,12 +431,62 @@ export default function App() {
                   })}
                 </div>
 
+                {status.connected && !status.defaultRouteOK && (
+                  <div className="error-banner">
+                    <strong>默认路由未接管：</strong>系统默认路由仍未指向隧道网卡（当前有效 Metric {status.defaultRouteEffective || '—'}），代理不会生效。请断开后重新连接；若仍失败，请检查是否有其他 VPN 或路由策略覆盖了默认路由。
+                  </div>
+                )}
+
+                <div className="section-title">连接状态</div>
+                <div className="conn-grid">
+                  <div className="conn-card">
+                    <div className="conn-label">隧道接口</div>
+                    <div className="conn-val mono">{status.interface || '—'} <span className="muted">#{status.interfaceIndex}</span></div>
+                    <div className="conn-sub">IP {status.tunnelIP || '—'} · Metric {status.interfaceMetric}</div>
+                  </div>
+                  <div className="conn-card">
+                    <div className="conn-label">物理出口</div>
+                    <div className="conn-val">{status.physicalName || '—'}</div>
+                    <div className="conn-sub mono">{status.physicalIP || '—'} · 网关 {status.physicalGateway || '—'} · Metric {status.physicalMetric}</div>
+                  </div>
+                  <div className={`conn-card ${status.connected ? (status.defaultRouteOK ? 'ok' : 'warn') : ''}`}>
+                    <div className="conn-label">默认路由</div>
+                    <div className="conn-val">{!status.connected ? '—' : status.defaultRouteOK ? '✓ 已由隧道接管' : '⚠ 未接管'}</div>
+                    <div className="conn-sub">WinTun 有效 Metric {status.defaultRouteEffective || '—'}</div>
+                  </div>
+                  <div className={`conn-card ${status.connected ? (status.handshakeAge >= 0 ? 'ok' : 'warn') : ''}`}>
+                    <div className="conn-label">WireGuard 握手</div>
+                    <div className="conn-val">{!status.connected ? '—' : status.handshakeAge < 0 ? '等待握手…' : status.handshakeAge <= 3 ? '刚刚' : `${status.handshakeAge} 秒前`}</div>
+                    <div className="conn-sub">设备接收 {fmtBytes(status.rxBytes)} · 发送 {fmtBytes(status.txBytes)}</div>
+                  </div>
+                </div>
+
                 <div className="section-title">实时流量</div>
                 <div className="stat-grid">
+                  <div className="stat"><div className="stat-label">隧道速率</div><div className="stat-val">{fmtSpeed(rate.rx)} ↓</div><div className="stat-sub">{fmtSpeed(rate.tx)} ↑</div></div>
                   <div className="stat"><div className="stat-label">VPN 流量</div><div className="stat-val">{fmtBytes(status.stats.vpnBytes)}</div><div className="stat-sub">{status.stats.vpnPackets} 包</div></div>
                   <div className="stat"><div className="stat-label">直连流量</div><div className="stat-val">{fmtBytes(status.stats.directBytes)}</div><div className="stat-sub">{status.stats.directPackets} 包</div></div>
                   <div className="stat"><div className="stat-label">NAT 会话</div><div className="stat-val">{status.stats.activeNAT}</div><div className="stat-sub">已识别进程 {status.stats.ownerEntries}</div></div>
                   <div className="stat"><div className="stat-label">GeoIP 缓存</div><div className="stat-val">{status.stats.geoHit + status.stats.geoMiss}</div><div className="stat-sub">命中 {status.stats.geoHit} · 丢弃 {status.stats.dropped}</div></div>
+                </div>
+
+                <div className="section-title">最近分流决策</div>
+                <div className="panel decision-panel">
+                  {(status.decisions ?? []).length === 0 && (
+                    <div className="muted">暂无分流记录。访问网页或运行联网程序后，这里会显示目标 IP、进程、国家与走向。</div>
+                  )}
+                  <div className="decision-list">
+                    {[...(status.decisions ?? [])].reverse().map((d, i) => (
+                      <div className="decision-row" key={`${d.time}-${d.dest}-${i}`}>
+                        <span className="mono dec-time">{d.time}</span>
+                        <span className={`dec-tag ${d.vpn ? 'vpn' : 'direct'}`}>{d.vpn ? 'VPN' : '直连'}</span>
+                        <span className="mono dec-dest">{d.dest}</span>
+                        <span className="mono dec-cc">{d.country || '--'}</span>
+                        <span className="mono dec-proc" title={d.process}>{baseName(d.process) || '未知进程'}</span>
+                        <span className="mono muted dec-size">{fmtBytes(d.bytes)}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="section-head">

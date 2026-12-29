@@ -22,10 +22,34 @@ import (
 const (
 	NATPortStart        = 45000
 	NATPortEnd          = 45999
-	TunnelMetric        = 5
+	TunnelMetric        = 1
 	EndpointRouteMetric = 1
 	natTimeout          = 90 * time.Second
+	maxDecisions        = 40
 )
+
+// Decision is a recent routing choice shown in the GUI.
+type Decision struct {
+	Time    string `json:"time"`
+	Process string `json:"process"`
+	Dest    string `json:"dest"`
+	Proto   string `json:"proto"`
+	Country string `json:"country"`
+	VPN     bool   `json:"vpn"`
+	Bytes   int    `json:"bytes"`
+}
+
+// LinkInfo summarizes tunnel / physical interface state for the GUI.
+type LinkInfo struct {
+	InterfaceIndex        uint32 `json:"interfaceIndex"`
+	InterfaceMetric       uint32 `json:"interfaceMetric"`
+	PhysicalName          string `json:"physicalName"`
+	PhysicalIP            string `json:"physicalIP"`
+	PhysicalGateway       string `json:"physicalGateway"`
+	PhysicalMetric        uint32 `json:"physicalMetric"`
+	DefaultRouteOK        bool   `json:"defaultRouteOK"`
+	DefaultRouteEffective uint32 `json:"defaultRouteEffective"`
+}
 
 // Stats holds live traffic counters.
 type Stats struct {
@@ -76,6 +100,9 @@ type Router struct {
 	vpnPackets, vpnBytes       atomic.Uint64
 	directPackets, directBytes atomic.Uint64
 	dropped                    atomic.Uint64
+
+	decMu     sync.Mutex
+	decisions []Decision
 }
 
 // New creates a router around an existing WinTun device.
@@ -92,7 +119,7 @@ func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []neti
 	if !phys.IPv4.IsValid() {
 		return nil, fmt.Errorf("physical adapter has no IPv4 address")
 	}
-	raw, err := rawsock.Open(phys.IPv4)
+	raw, err := rawsock.Open(phys.IPv4, phys.Index)
 	if err != nil {
 		diag.Trace("router", "New: rawsock.Open failed: "+err.Error())
 		return nil, err
@@ -161,6 +188,13 @@ func (r *Router) ApplyRoutes() error {
 		return fmt.Errorf("assign tunnel IP: %w", err)
 	}
 	diag.Trace("router", "ApplyRoutes: AddIPAddress ok")
+	// Windows ranks routes by route metric + interface metric. Pin the WinTun
+	// interface metric low so its default route beats the physical uplink.
+	if err := iphlp.SetInterfaceMetric(r.ifaceLUID, r.ifaceIndex, TunnelMetric); err != nil {
+		diag.Trace("router", "ApplyRoutes: SetInterfaceMetric failed: "+err.Error())
+		return fmt.Errorf("set tunnel interface metric: %w", err)
+	}
+	diag.Trace("router", "ApplyRoutes: SetInterfaceMetric ok")
 	zero := netip.IPv4Unspecified()
 	if err := iphlp.AddRoute(r.ifaceLUID, r.ifaceIndex, netip.PrefixFrom(zero, 0), zero, TunnelMetric); err != nil {
 		diag.Trace("router", "ApplyRoutes: AddRoute default failed: "+err.Error())
@@ -196,6 +230,88 @@ func (r *Router) SetPolicy(p Policy) {
 // Policy returns the active routing policy.
 func (r *Router) Policy() Policy {
 	return *r.policy.Load()
+}
+
+// LinkInfo reports interface metrics and whether the WinTun default route wins.
+func (r *Router) LinkInfo() LinkInfo {
+	info := LinkInfo{
+		InterfaceIndex:  r.ifaceIndex,
+		PhysicalName:    r.physical.FriendlyName,
+		PhysicalIP:      r.physical.IPv4.String(),
+		PhysicalGateway: r.physicalGW.String(),
+	}
+	if info.PhysicalName == "" {
+		info.PhysicalName = r.physical.Name
+	}
+	if m, err := iphlp.InterfaceMetric(r.ifaceLUID, r.ifaceIndex); err == nil {
+		info.InterfaceMetric = m
+	}
+	if m, err := iphlp.InterfaceMetric(r.physical.LUID, r.physical.Index); err == nil {
+		info.PhysicalMetric = m
+	}
+	if idx, eff, err := iphlp.BestDefaultRoute(); err == nil {
+		info.DefaultRouteEffective = eff
+		info.DefaultRouteOK = idx == r.ifaceIndex
+	}
+	return info
+}
+
+// RecentDecisions returns a snapshot of recent packet decisions (oldest first).
+func (r *Router) RecentDecisions() []Decision {
+	r.decMu.Lock()
+	defer r.decMu.Unlock()
+	out := make([]Decision, len(r.decisions))
+	copy(out, r.decisions)
+	return out
+}
+
+func protoLabel(p uint8) string {
+	switch p {
+	case packet.ProtoTCP:
+		return "TCP"
+	case packet.ProtoUDP:
+		return "UDP"
+	case packet.ProtoICMP:
+		return "ICMP"
+	default:
+		return fmt.Sprintf("IP/%d", p)
+	}
+}
+
+func (r *Router) recordDecision(f packet.Flow, proc string, vpn bool, n int) {
+	dest := f.Dst.String()
+	if f.Proto == packet.ProtoTCP || f.Proto == packet.ProtoUDP {
+		dest = fmt.Sprintf("%s:%d", f.Dst, f.DstPort)
+	}
+	d := Decision{
+		Time:    time.Now().Format("15:04:05"),
+		Process: proc,
+		Dest:    dest,
+		Proto:   protoLabel(f.Proto),
+		Country: "",
+		VPN:     vpn,
+		Bytes:   n,
+	}
+	// Only resolve the country when a country rule might use it; geoip lookup
+	// is in-memory and cheap, so always include it for diagnostics.
+	d.Country = geoip.Lookup(f.Dst)
+	r.decMu.Lock()
+	if n := len(r.decisions); n > 0 {
+		last := &r.decisions[n-1]
+		if last.Process == d.Process && last.Dest == d.Dest && last.Proto == d.Proto && last.VPN == d.VPN {
+			last.Time = d.Time
+			last.Bytes = d.Bytes
+			r.decMu.Unlock()
+			return
+		}
+	}
+	if len(r.decisions) >= maxDecisions {
+		copy(r.decisions, r.decisions[1:])
+		r.decisions[maxDecisions-1] = d
+	} else {
+		r.decisions = append(r.decisions, d)
+	}
+	r.decMu.Unlock()
 }
 
 // Stats returns live counters.
@@ -277,10 +393,12 @@ func (r *Router) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		proc := r.ownerOf(flow)
 		pol := *r.policy.Load()
 		if pol.Decide(flow.Dst, proc, r.endpoints[flow.Dst]) {
+			r.recordDecision(flow, proc, true, len(pkt))
 			r.vpnPackets.Add(1)
 			r.vpnBytes.Add(uint64(len(pkt)))
 			return 1, nil
 		}
+		r.recordDecision(flow, proc, false, len(pkt))
 		if err := r.sendDirect(pkt, flow, ihl); err == nil {
 			r.directPackets.Add(1)
 			r.directBytes.Add(uint64(len(pkt)))
@@ -382,7 +500,7 @@ func (r *Router) sendDirect(pkt []byte, f packet.Flow, ihl int) error {
 		if err := packet.RewriteIPv4SrcNAT(pkt, r.physical.IPv4, ext); err != nil {
 			return err
 		}
-		return r.raw.Send(pkt)
+		return r.raw.Send(pkt, f.Dst)
 	}
 	r.natMu.Unlock()
 
@@ -409,7 +527,7 @@ func (r *Router) sendDirect(pkt []byte, f packet.Flow, ihl int) error {
 	if err := packet.RewriteIPv4SrcNAT(pkt, r.physical.IPv4, ext); err != nil {
 		return err
 	}
-	return r.raw.Send(pkt)
+	return r.raw.Send(pkt, f.Dst)
 }
 
 func (r *Router) recvLoop() {

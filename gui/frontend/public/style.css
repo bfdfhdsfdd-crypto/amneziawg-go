@@ -143,11 +143,43 @@ nav { display: flex; flex-direction: column; gap: 4px; }
 }
 .preset-desc { font-size: 11px; color: var(--muted); }
 
-.stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
 .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 13px 15px; }
 .stat-label { color: var(--muted); font-size: 11px; }
 .stat-val { font-size: 21px; font-weight: 700; margin: 5px 0 2px; }
 .stat-sub { font-size: 10px; color: var(--muted); }
+
+.conn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.conn-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
+  padding: 12px 14px; position: relative; overflow: hidden;
+}
+.conn-card.ok { border-color: rgba(110, 231, 183, 0.45); }
+.conn-card.warn { border-color: rgba(251, 191, 36, 0.55); background: rgba(251, 191, 36, 0.06); }
+.conn-label { color: var(--muted); font-size: 11px; margin-bottom: 5px; }
+.conn-val { font-size: 15px; font-weight: 700; margin-bottom: 4px; word-break: break-all; }
+.conn-card.ok .conn-val { color: var(--accent2); }
+.conn-card.warn .conn-val { color: var(--warn); }
+.conn-sub { font-size: 10px; color: var(--muted); line-height: 1.5; word-break: break-all; }
+
+.decision-panel { padding: 8px 12px; }
+.decision-list { max-height: 190px; overflow-y: auto; }
+.decision-row {
+  display: flex; align-items: center; gap: 10px; padding: 5px 2px;
+  border-bottom: 1px solid #232b3d; font-size: 11px;
+}
+.decision-row:last-child { border-bottom: none; }
+.dec-time { color: #64748b; flex-shrink: 0; }
+.dec-tag {
+  flex-shrink: 0; width: 34px; text-align: center; border-radius: 4px;
+  padding: 1px 0; font-size: 10px; font-weight: 700;
+}
+.dec-tag.vpn { background: rgba(79, 140, 255, 0.18); color: var(--accent); border: 1px solid rgba(79, 140, 255, 0.45); }
+.dec-tag.direct { background: rgba(110, 231, 183, 0.12); color: var(--accent2); border: 1px solid rgba(110, 231, 183, 0.35); }
+.dec-dest { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dec-cc { width: 26px; flex-shrink: 0; color: #93c5fd; }
+.dec-proc { width: 120px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #cbd5e1; }
+.dec-size { width: 56px; flex-shrink: 0; text-align: right; }
 
 .policy-summary {
   background: var(--panel); border: 1px solid var(--border); border-radius: 9px;

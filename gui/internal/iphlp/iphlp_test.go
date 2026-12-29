@@ -73,3 +73,24 @@ func TestAddrToSockaddrInet6IPv4Layout(t *testing.T) {
 		t.Fatalf("ipv6 sockaddr mismatch: family=%d addr=%v", sa6.Family, sa6.Addr)
 	}
 }
+
+func TestInterfaceMetricsAndBestDefaultRoute(t *testing.T) {
+	all, err := AllAdapters()
+	if err != nil {
+		t.Fatalf("AllAdapters: %v", err)
+	}
+	if len(all) == 0 {
+		t.Fatal("no adapters")
+	}
+	if _, err := InterfaceMetric(all[0].LUID, all[0].Index); err != nil {
+		t.Fatalf("InterfaceMetric: %v", err)
+	}
+	idx, eff, err := BestDefaultRoute()
+	if err != nil {
+		t.Fatalf("BestDefaultRoute: %v", err)
+	}
+	if idx == 0 {
+		t.Fatal("BestDefaultRoute returned iface 0")
+	}
+	t.Logf("best default route iface=%d effective metric=%d", idx, eff)
+}
