@@ -437,37 +437,31 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="section-title">连接状态</div>
-                <div className="conn-grid">
-                  <div className="conn-card">
-                    <div className="conn-label">隧道接口</div>
-                    <div className="conn-val mono">{status.interface || '—'} <span className="muted">#{status.interfaceIndex}</span></div>
-                    <div className="conn-sub">IP {status.tunnelIP || '—'} · Metric {status.interfaceMetric}</div>
+                <div className="section-title">运行状态</div>
+                <div className="status-panel">
+                  <div className="status-main">
+                    <span className={`status-dot lg ${status.connected ? 'on' : ''}`} />
+                    <div className="status-texts">
+                      <div className="status-title">{status.connected ? '已连接' : '未连接'}</div>
+                      <div className="status-sub mono">
+                        {status.connected
+                          ? `${status.interface} · ${status.tunnelIP} · ${fmtUptime(status.uptime)}`
+                          : '点击右上角「连接 VPN」启动隧道'}
+                      </div>
+                    </div>
+                    <div className="status-mini">
+                      <div><span>下行</span><strong>{fmtSpeed(rate.rx)}</strong></div>
+                      <div><span>上行</span><strong>{fmtSpeed(rate.tx)}</strong></div>
+                      <div><span>握手</span><strong>{!status.connected ? '—' : status.handshakeAge < 0 ? '等待中' : status.handshakeAge <= 3 ? '刚刚' : `${status.handshakeAge}s 前`}</strong></div>
+                      <div><span>路由</span><strong className={status.connected && !status.defaultRouteOK ? 'warn-text' : ''}>{!status.connected ? '—' : status.defaultRouteOK ? '已接管' : '未接管'}</strong></div>
+                    </div>
                   </div>
-                  <div className="conn-card">
-                    <div className="conn-label">物理出口</div>
-                    <div className="conn-val">{status.physicalName || '—'}</div>
-                    <div className="conn-sub mono">{status.physicalIP || '—'} · 网关 {status.physicalGateway || '—'} · Metric {status.physicalMetric}</div>
+                  <div className="status-foot">
+                    <span>VPN <strong>{fmtBytes(status.stats.vpnBytes)}</strong> · {status.stats.vpnPackets} 包</span>
+                    <span>直连 <strong>{fmtBytes(status.stats.directBytes)}</strong> · {status.stats.directPackets} 包</span>
+                    <span>NAT 会话 <strong>{status.stats.activeNAT}</strong></span>
+                    <span>物理出口 <strong>{status.physicalName || '—'}</strong></span>
                   </div>
-                  <div className={`conn-card ${status.connected ? (status.defaultRouteOK ? 'ok' : 'warn') : ''}`}>
-                    <div className="conn-label">默认路由</div>
-                    <div className="conn-val">{!status.connected ? '—' : status.defaultRouteOK ? '✓ 已由隧道接管' : '⚠ 未接管'}</div>
-                    <div className="conn-sub">WinTun 有效 Metric {status.defaultRouteEffective || '—'}</div>
-                  </div>
-                  <div className={`conn-card ${status.connected ? (status.handshakeAge >= 0 ? 'ok' : 'warn') : ''}`}>
-                    <div className="conn-label">WireGuard 握手</div>
-                    <div className="conn-val">{!status.connected ? '—' : status.handshakeAge < 0 ? '等待握手…' : status.handshakeAge <= 3 ? '刚刚' : `${status.handshakeAge} 秒前`}</div>
-                    <div className="conn-sub">设备接收 {fmtBytes(status.rxBytes)} · 发送 {fmtBytes(status.txBytes)}</div>
-                  </div>
-                </div>
-
-                <div className="section-title">实时流量</div>
-                <div className="stat-grid">
-                  <div className="stat"><div className="stat-label">隧道速率</div><div className="stat-val">{fmtSpeed(rate.rx)} ↓</div><div className="stat-sub">{fmtSpeed(rate.tx)} ↑</div></div>
-                  <div className="stat"><div className="stat-label">VPN 流量</div><div className="stat-val">{fmtBytes(status.stats.vpnBytes)}</div><div className="stat-sub">{status.stats.vpnPackets} 包</div></div>
-                  <div className="stat"><div className="stat-label">直连流量</div><div className="stat-val">{fmtBytes(status.stats.directBytes)}</div><div className="stat-sub">{status.stats.directPackets} 包</div></div>
-                  <div className="stat"><div className="stat-label">NAT 会话</div><div className="stat-val">{status.stats.activeNAT}</div><div className="stat-sub">已识别进程 {status.stats.ownerEntries}</div></div>
-                  <div className="stat"><div className="stat-label">GeoIP 缓存</div><div className="stat-val">{status.stats.geoHit + status.stats.geoMiss}</div><div className="stat-sub">命中 {status.stats.geoHit} · 丢弃 {status.stats.dropped}</div></div>
                 </div>
 
                 <div className="section-title">最近分流决策</div>
@@ -476,7 +470,7 @@ export default function App() {
                     <div className="muted">暂无分流记录。访问网页或运行联网程序后，这里会显示目标 IP、进程、国家与走向。</div>
                   )}
                   <div className="decision-list">
-                    {[...(status.decisions ?? [])].reverse().map((d, i) => (
+                    {[...(status.decisions ?? [])].slice(-12).reverse().map((d, i) => (
                       <div className="decision-row" key={`${d.time}-${d.dest}-${i}`}>
                         <span className="mono dec-time">{d.time}</span>
                         <span className={`dec-tag ${d.vpn ? 'vpn' : 'direct'}`}>{d.vpn ? 'VPN' : '直连'}</span>
@@ -510,22 +504,6 @@ export default function App() {
                       <span className="log-msg">{l.message}</span>
                     </div>
                   ))}
-                </div>
-
-                <div className="section-title">当前策略</div>
-                <div className="policy-summary">
-                  <div><span>默认走向</span><strong>{policy.defaultVPN ? 'VPN' : '直连'}</strong></div>
-                  <div><span>进程分流</span><strong>{policy.processMode === 'off' ? '关闭' : policy.processMode === 'include' ? `仅 ${(policy.processRules ?? []).length} 个进程走 VPN` : `${(policy.processRules ?? []).length} 个进程直连`}</strong></div>
-                  <div><span>国家分流</span><strong>{policy.countryMode === 'off' ? '关闭' : policy.countryMode === 'include' ? `仅 ${(policy.countryRules ?? []).length} 个国家/地区走 VPN` : `${(policy.countryRules ?? []).length} 个国家/地区直连`}</strong></div>
-                  <div><span>优先级</span><strong>{policy.processFirst ? '进程优先' : '国家优先'}</strong></div>
-                  <div><span>局域网直连</span><strong>{policy.bypassLAN ? '开启' : '关闭'}</strong></div>
-                </div>
-
-                <div className="section-title">GeoIP 查询</div>
-                <div className="row">
-                  <input className="input" placeholder="输入 IP，例如 8.8.8.8" value={ipQuery} onChange={(e) => setIpQuery(e.target.value)} />
-                  <button className="btn" onClick={() => run(async () => setIpResult(await Svc.GeoIPLookup(ipQuery)))}>查询</button>
-                  {ipResult && <span className="mono result">{ipResult}</span>}
                 </div>
               </>
             )}
@@ -626,6 +604,13 @@ export default function App() {
                       </label>
                     ))}
                   </div>
+                </div>
+
+                <div className="section-title">IP 国家查询</div>
+                <div className="row" style={{ margin: 0 }}>
+                  <input className="input" placeholder="输入 IP，例如 8.8.8.8" value={ipQuery} onChange={(e) => setIpQuery(e.target.value)} />
+                  <button className="btn" onClick={() => run(async () => setIpResult(await Svc.GeoIPLookup(ipQuery)))}>查询</button>
+                  {ipResult && <span className="mono result">{ipResult}</span>}
                 </div>
               </>
             )}
