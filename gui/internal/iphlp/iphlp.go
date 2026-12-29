@@ -422,6 +422,12 @@ func SetInterfaceMetric(luid uint64, ifaceIndex uint32, metric uint32) error {
 	}
 	row.UseAutomaticMetric = 0
 	row.Metric = metric
+	// For IPv4, SitePrefixLength must be 0; GetIpInterfaceEntry may return a
+	// non-zero value, which makes SetIpInterfaceEntry fail with
+	// ERROR_INVALID_PARAMETER.
+	if row.Family == afInet {
+		row.SitePrefixLength = 0
+	}
 	r, _, _ := procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
 	if r != 0 {
 		return fmt.Errorf("SetIpInterfaceEntry(iface=%d, metric=%d) = %w", ifaceIndex, metric, syscall.Errno(r))

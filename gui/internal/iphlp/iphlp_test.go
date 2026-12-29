@@ -3,6 +3,7 @@
 package iphlp
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"unsafe"
@@ -93,4 +94,43 @@ func TestInterfaceMetricsAndBestDefaultRoute(t *testing.T) {
 		t.Fatal("BestDefaultRoute returned iface 0")
 	}
 	t.Logf("best default route iface=%d effective metric=%d", idx, eff)
+}
+
+func TestSetInterfaceMetricLoopback(t *testing.T) {
+	const ifTypeSoftwareLoopback = 24
+	all, err := AllAdapters()
+	if err != nil {
+		t.Fatalf("AllAdapters: %v", err)
+	}
+	var lo Adapter
+	for _, a := range all {
+		if a.IfType == ifTypeSoftwareLoopback && a.LUID != 0 && a.Index != 0 {
+			lo = a
+			break
+		}
+	}
+	if lo.Index == 0 {
+		t.Skip("no loopback adapter")
+	}
+	var orig windows.MibIpInterfaceRow
+	orig.Family = afInet
+	orig.InterfaceLuid = lo.LUID
+	orig.InterfaceIndex = lo.Index
+	if err := windows.GetIpInterfaceEntry(&orig); err != nil {
+		t.Fatalf("GetIpInterfaceEntry(loopback): %v", err)
+	}
+	t.Logf("loopback iface=%d luid=0x%x SitePrefixLength=%d metric=%d auto=%d",
+		lo.Index, lo.LUID, orig.SitePrefixLength, orig.Metric, orig.UseAutomaticMetric)
+	if err := SetInterfaceMetric(lo.LUID, lo.Index, orig.Metric); err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Skip("requires administrator privileges")
+		}
+		t.Fatalf("SetInterfaceMetric(loopback): %v", err)
+	}
+	// Restore original state.
+	orig.SitePrefixLength = 0
+	r, _, _ := procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&orig)))
+	if r != 0 {
+		t.Logf("restore SetIpInterfaceEntry failed: %v", windows.Errno(r))
+	}
 }
