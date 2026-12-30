@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -599,6 +600,16 @@ func (s *uiState) saveProfile() error {
 	}
 	if name == "" {
 		name = "profile"
+	}
+	if s.editingProfile.Get() == "" {
+		if existing := sanitizeProfileName(name); s.svc.profileExists(existing) {
+			s.toast("配置已存在，未导入：" + existing)
+			return nil
+		}
+		if dup := s.svc.findDuplicateProfile(s.editText.Get()); dup != "" {
+			s.toast("配置内容与已有配置相同，未导入：" + dup)
+			return nil
+		}
 	}
 	if err := s.svc.ImportConfig(name, s.editText.Get()); err != nil {
 		return err
@@ -1267,19 +1278,31 @@ func (s *uiState) configPage() fluidui.Element {
 			return err
 		}
 		imported := make([]string, 0, len(paths))
+		skipped := make([]string, 0)
 		for _, path := range paths {
 			name, err := s.svc.ImportConfigFromFile(path)
 			if err != nil {
-				if len(imported) > 0 {
+				if errors.Is(err, ErrProfileExists) {
+					skipped = append(skipped, name)
+					continue
+				}
+				if len(imported) > 0 || len(skipped) > 0 {
 					s.refreshProfiles()
 				}
 				return err
 			}
 			imported = append(imported, name)
 		}
-		if len(imported) > 0 {
+		if len(imported) > 0 || len(skipped) > 0 {
 			s.refreshProfiles()
+		}
+		switch {
+		case len(imported) > 0 && len(skipped) > 0:
+			s.toast("已导入：" + strings.Join(imported, "、") + "；已存在跳过：" + strings.Join(skipped, "、"))
+		case len(imported) > 0:
 			s.toast("已导入配置：" + strings.Join(imported, "、"))
+		case len(skipped) > 0:
+			s.toast("配置已存在，未导入：" + strings.Join(skipped, "、"))
 		}
 		return nil
 	}

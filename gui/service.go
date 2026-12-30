@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -664,7 +665,59 @@ func (s *AppService) ImportConfig(name, content string) error {
 	return s.activateProfile(name, cfg)
 }
 
+// ErrProfileExists is returned when an imported configuration duplicates an
+// already saved profile, either by name or by content.
+var ErrProfileExists = errors.New("配置已存在")
+
+// normalizedConf canonicalizes line endings and surrounding whitespace so two
+// .conf files that differ only in CRLF/LF are treated as the same content.
+func normalizedConf(content string) string {
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	content = strings.ReplaceAll(content, "\r", "\n")
+	return strings.TrimSpace(content)
+}
+
+// profileExists reports whether a saved profile with this name exists.
+func (s *AppService) profileExists(name string) bool {
+	p, err := s.profilePath(name)
+	if err != nil {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+// findDuplicateProfile returns the name of a saved profile whose content equals
+// content, or "" when none matches.
+func (s *AppService) findDuplicateProfile(content string) string {
+	target := normalizedConf(content)
+	dir, err := configDir()
+	if err != nil {
+		return ""
+	}
+	profilesDir := filepath.Join(dir, "profiles")
+	entries, err := os.ReadDir(profilesDir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(profilesDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if normalizedConf(string(b)) == target {
+			return strings.TrimSuffix(e.Name(), ".conf")
+		}
+	}
+	return ""
+}
+
 // ImportConfigFromFile reads a .conf file from disk, validates and imports it.
+// It returns ErrProfileExists (with the conflicting profile name) when a saved
+// profile already has the same name or the same content.
 func (s *AppService) ImportConfigFromFile(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -675,6 +728,12 @@ func (s *AppService) ImportConfigFromFile(path string) (string, error) {
 		return "", fmt.Errorf("配置校验失败: %w", err)
 	}
 	name := sanitizeProfileName(filepath.Base(path))
+	if s.profileExists(name) {
+		return name, ErrProfileExists
+	}
+	if dup := s.findDuplicateProfile(string(b)); dup != "" {
+		return dup, ErrProfileExists
+	}
 	p, err := s.profilePath(name)
 	if err != nil {
 		return "", err

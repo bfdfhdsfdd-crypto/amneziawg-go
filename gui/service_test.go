@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,5 +202,55 @@ func TestImportExportConfigFile(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("renamed profile not listed")
+	}
+}
+
+func TestImportConfigFileDeduplicates(t *testing.T) {
+	s := &AppService{}
+	dir := t.TempDir()
+	write := func(sub, name, content string) string {
+		t.Helper()
+		d := filepath.Join(dir, sub)
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(d, name)
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	changed := strings.Replace(testConf, "Jc = 4", "Jc = 5", 1)
+
+	first := write("src1", "dedup-one.conf", testConf)
+	name, err := s.ImportConfigFromFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DeleteProfile(name)
+
+	// Same file imported again: skipped by name.
+	if got, err := s.ImportConfigFromFile(first); !errors.Is(err, ErrProfileExists) || got != name {
+		t.Fatalf("re-import same file = (%q, %v), want (%q, ErrProfileExists)", got, err, name)
+	}
+	// Same name, different content: skipped by name.
+	sameName := write("src2", "dedup-one.conf", changed)
+	if got, err := s.ImportConfigFromFile(sameName); !errors.Is(err, ErrProfileExists) || got != name {
+		t.Fatalf("import same name = (%q, %v), want (%q, ErrProfileExists)", got, err, name)
+	}
+	// Different name, same content (CRLF variant): skipped by content.
+	dupContent := write("src3", "dedup-copy.conf", strings.ReplaceAll(testConf, "\n", "\r\n"))
+	if got, err := s.ImportConfigFromFile(dupContent); !errors.Is(err, ErrProfileExists) || got != name {
+		t.Fatalf("import duplicate content = (%q, %v), want (%q, ErrProfileExists)", got, err, name)
+	}
+	// Different name and content: imported.
+	unique := write("src4", "dedup-two.conf", changed)
+	name2, err := s.ImportConfigFromFile(unique)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DeleteProfile(name2)
+	if name2 != "dedup-two" {
+		t.Fatalf("imported name = %q", name2)
 	}
 }
