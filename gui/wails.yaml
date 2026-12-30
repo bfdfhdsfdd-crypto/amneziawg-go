@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://v3.wails.io/schemas/wails.v3.json
+version: 3
+project:
+  name: amneziawggui
+  product_name: AmneziaWG Split
+  identifier: com.amneziawg.split
+  version: 0.1.0
+  binary_name: amneziawggui
+  company: AmneziaWG Split
+  description: AmneziaWG GUI with process and country split tunneling
+  copyright: © 2026, AmneziaWG Split
+  comments: AmneziaWG Go fork with Wails v3 FluidUI GUI
+  native: true
+  icon: build/appicon.png
+frontend:
+  disabled: true
+build:
+  output: bin
+dev:
+  watch: ['**/*.go', go.mod, go.sum, wails.yaml]
+windows:
+  formats: [nsis]

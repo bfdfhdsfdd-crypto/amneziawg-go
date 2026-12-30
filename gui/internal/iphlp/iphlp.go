@@ -13,6 +13,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/packet"
 )
 
 const (
@@ -542,7 +544,6 @@ func BestDefaultRoute() (uint32, uint32, error) {
 		return 0, 0, err
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
-	metricCache := map[uint32]uint32{}
 	bestIdx := uint32(0)
 	bestEff := ^uint32(0)
 	for i := range table.Rows() {
@@ -554,12 +555,11 @@ func BestDefaultRoute() (uint32, uint32, error) {
 		if !ok || !ip.IsUnspecified() {
 			continue
 		}
-		im, ok := metricCache[row.InterfaceIndex]
-		if !ok {
-			if v, err := InterfaceMetric(row.InterfaceLuid, row.InterfaceIndex); err == nil {
-				im = v
-			}
-			metricCache[row.InterfaceIndex] = im
+		// Default routes are few; querying the interface metric per row is
+		// cheaper than building a cache map on every status tick.
+		var im uint32
+		if v, err := InterfaceMetric(row.InterfaceLuid, row.InterfaceIndex); err == nil {
+			im = v
 		}
 		eff := row.Metric + im
 		if eff < bestEff {
@@ -600,10 +600,27 @@ func portFromNetOrder(v uint32) uint16 {
 	return uint16(v>>8 | v<<8)
 }
 
+// FlowKey identifies a socket for owner lookup. UDP keys carry only the local
+// address and port; Dst and DstPort are zero.
+type FlowKey struct {
+	Proto            uint8
+	Src, Dst         netip.Addr
+	SrcPort, DstPort uint16
+}
+
+// Buffers reused across SocketOwners calls (ownerLoop is its only caller in
+// production); ownerScanMu also guards them for tests calling concurrently.
+var (
+	ownerScanMu sync.Mutex
+	ownerTCPBuf []byte
+	ownerUDPBuf []byte
+)
+
 // SocketOwners snapshots TCP/UDP socket owner executable paths.
-// Keys: "tcp:localIP:localPort:remoteIP:remotePort" and "udp:localIP:localPort".
-func SocketOwners() (map[string]string, error) {
-	out := make(map[string]string, 512)
+func SocketOwners() (map[FlowKey]string, error) {
+	ownerScanMu.Lock()
+	defer ownerScanMu.Unlock()
+	out := make(map[FlowKey]string, 512)
 	cache := map[uint32]string{}
 	pathOf := func(pid uint32) string {
 		if p, ok := cache[pid]; ok {
@@ -618,7 +635,10 @@ func SocketOwners() (map[string]string, error) {
 	size := uint32(0)
 	_, _, _ = procGetExtendedTcpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, afInet, TCP_TABLE_OWNER_PID_ALL, 0)
 	if size > 0 {
-		buf := make([]byte, size)
+		if cap(ownerTCPBuf) < int(size) {
+			ownerTCPBuf = make([]byte, size)
+		}
+		buf := ownerTCPBuf[:size]
 		r, _, errno := procGetExtendedTcpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, afInet, TCP_TABLE_OWNER_PID_ALL, 0)
 		if r == 0 {
 			count := binary.LittleEndian.Uint32(buf[:4])
@@ -628,7 +648,7 @@ func SocketOwners() (map[string]string, error) {
 				ra := ipv4FromLE(row.RemoteAddr)
 				lp := portFromNetOrder(row.LocalPort)
 				rp := portFromNetOrder(row.RemotePort)
-				k := fmt.Sprintf("tcp:%s:%d:%s:%d", la, lp, ra, rp)
+				k := FlowKey{Proto: packet.ProtoTCP, Src: la, Dst: ra, SrcPort: lp, DstPort: rp}
 				out[k] = pathOf(row.OwningPID)
 			}
 		} else {
@@ -640,7 +660,10 @@ func SocketOwners() (map[string]string, error) {
 	size = 0
 	_, _, _ = procGetExtendedUdpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, afInet, UDP_TABLE_OWNER_PID, 0)
 	if size > 0 {
-		buf := make([]byte, size)
+		if cap(ownerUDPBuf) < int(size) {
+			ownerUDPBuf = make([]byte, size)
+		}
+		buf := ownerUDPBuf[:size]
 		r, _, _ := procGetExtendedUdpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, afInet, UDP_TABLE_OWNER_PID, 0)
 		if r == 0 {
 			count := binary.LittleEndian.Uint32(buf[:4])
@@ -648,12 +671,50 @@ func SocketOwners() (map[string]string, error) {
 			for _, row := range rows {
 				la := ipv4FromLE(row.LocalAddr)
 				lp := portFromNetOrder(row.LocalPort)
-				k := fmt.Sprintf("udp:%s:%d", la, lp)
+				k := FlowKey{Proto: packet.ProtoUDP, Src: la, SrcPort: lp}
 				out[k] = pathOf(row.OwningPID)
 			}
 		}
 	}
 	return out, nil
+}
+
+var (
+	procGetProcessMemoryInfo = windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetProcessMemoryInfo")
+)
+
+// processMemoryCounters mirrors PROCESS_MEMORY_COUNTERS from psapi.h.
+type processMemoryCounters struct {
+	cb                         uint32
+	PageFaultCount             uint32
+	PeakWorkingSetSize         uintptr
+	WorkingSetSize             uintptr
+	QuotaPeakPagedPoolUsage    uintptr
+	QuotaPagedPoolUsage        uintptr
+	QuotaPeakNonPagedPoolUsage uintptr
+	QuotaNonPagedPoolUsage     uintptr
+	PagefileUsage              uintptr
+	PeakPagefileUsage          uintptr
+}
+
+// ProcessMemory returns the working set size of pid in bytes, or 0 if the
+// process cannot be queried.
+func ProcessMemory(pid uint32) uint64 {
+	if pid <= 4 {
+		return 0
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(h)
+	var pmc processMemoryCounters
+	pmc.cb = uint32(unsafe.Sizeof(pmc))
+	r, _, _ := procGetProcessMemoryInfo.Call(uintptr(h), uintptr(unsafe.Pointer(&pmc)), uintptr(pmc.cb))
+	if r == 0 {
+		return 0
+	}
+	return uint64(pmc.WorkingSetSize)
 }
 
 var (
@@ -684,6 +745,9 @@ func ProcessPath(pid uint32) string {
 	}
 	p = windows.UTF16ToString(buf[:n])
 	pathCacheMu.Lock()
+	if len(pathCache) > 4096 {
+		pathCache = map[uint32]string{}
+	}
 	pathCache[pid] = p
 	pathCacheMu.Unlock()
 	return p

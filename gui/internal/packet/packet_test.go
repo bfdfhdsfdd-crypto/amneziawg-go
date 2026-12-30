@@ -20,7 +20,14 @@ func buildUDPPacket(src, dst [4]byte, sport, dport uint16, payload string) []byt
 	binary.BigEndian.PutUint16(l4[2:4], dport)
 	binary.BigEndian.PutUint16(l4[4:6], uint16(len(l4)))
 	copy(l4[8:], payload)
-	binary.BigEndian.PutUint16(l4[6:8], Checksum(append(pseudoHeader(src, dst, ProtoUDP, len(l4)), l4...)))
+	// Reference pseudo header built explicitly, so checksumPseudo is checked
+	// against the textbook construction.
+	pseudo := make([]byte, 12)
+	copy(pseudo[0:4], src[:])
+	copy(pseudo[4:8], dst[:])
+	pseudo[9] = ProtoUDP
+	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(l4)))
+	binary.BigEndian.PutUint16(l4[6:8], Checksum(append(pseudo, l4...)))
 	return b
 }
 

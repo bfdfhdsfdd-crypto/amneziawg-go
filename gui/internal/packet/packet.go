@@ -112,8 +112,8 @@ func Parse(buf []byte) (Flow, int, error) {
 	return Flow{}, 0, errors.New("unsupported IP version")
 }
 
-// Checksum computes the RFC 1071 16-bit internet checksum.
-func Checksum(b []byte) uint16 {
+// sum16 accumulates the 16-bit big-endian words of b.
+func sum16(b []byte) uint32 {
 	var sum uint32
 	for i := 0; i+1 < len(b); i += 2 {
 		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
@@ -121,20 +121,30 @@ func Checksum(b []byte) uint16 {
 	if len(b)%2 == 1 {
 		sum += uint32(b[len(b)-1]) << 8
 	}
+	return sum
+}
+
+func fold16(sum uint32) uint16 {
 	for sum>>16 != 0 {
 		sum = (sum & 0xffff) + (sum >> 16)
 	}
 	return ^uint16(sum)
 }
 
-func pseudoHeader(src, dst [4]byte, proto uint8, l4len int) []byte {
-	b := make([]byte, 12)
-	copy(b[0:4], src[:])
-	copy(b[4:8], dst[:])
-	b[8] = 0
-	b[9] = proto
-	binary.BigEndian.PutUint16(b[10:12], uint16(l4len))
-	return b
+// Checksum computes the RFC 1071 16-bit internet checksum.
+func Checksum(b []byte) uint16 {
+	return fold16(sum16(b))
+}
+
+// checksumPseudo returns the checksum over the IPv4 pseudo header
+// (src, dst, zero, proto, l4 length) and l4, without allocating.
+func checksumPseudo(src, dst [4]byte, proto uint8, l4 []byte) uint16 {
+	sum := sum16(l4)
+	sum += uint32(binary.BigEndian.Uint16(src[0:2])) + uint32(binary.BigEndian.Uint16(src[2:4]))
+	sum += uint32(binary.BigEndian.Uint16(dst[0:2])) + uint32(binary.BigEndian.Uint16(dst[2:4]))
+	sum += uint32(proto)
+	sum += uint32(uint16(len(l4)))
+	return fold16(sum)
 }
 
 func rewriteIPv4(buf []byte, addr netip.Addr, port uint16, replaceSrc bool) error {
@@ -174,7 +184,7 @@ func rewriteIPv4(buf []byte, addr netip.Addr, port uint16, replaceSrc bool) erro
 			binary.BigEndian.PutUint16(l4[2:4], port)
 		}
 		l4[16], l4[17] = 0, 0
-		c := Checksum(append(pseudoHeader(newSrc, newDst, proto, len(l4)), l4...))
+		c := checksumPseudo(newSrc, newDst, proto, l4)
 		binary.BigEndian.PutUint16(l4[16:18], c)
 	case ProtoUDP:
 		if len(l4) < 8 {
@@ -186,7 +196,7 @@ func rewriteIPv4(buf []byte, addr netip.Addr, port uint16, replaceSrc bool) erro
 			binary.BigEndian.PutUint16(l4[2:4], port)
 		}
 		binary.BigEndian.PutUint16(l4[6:8], 0)
-		c := Checksum(append(pseudoHeader(newSrc, newDst, proto, len(l4)), l4...))
+		c := checksumPseudo(newSrc, newDst, proto, l4)
 		if c == 0 {
 			c = 0xffff
 		}

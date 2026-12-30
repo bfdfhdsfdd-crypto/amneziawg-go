@@ -4,8 +4,10 @@ package router
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,7 +73,43 @@ type natEntry struct {
 	dstPort uint16
 	extPort uint16
 	proto   uint8
-	last    time.Time
+	last    atomic.Int64 // unix nanoseconds of last packet
+}
+
+// flowKey / natOutKey / natInKey are comparable struct keys: no per-packet
+// string formatting on the packet path.
+type flowKey struct {
+	Proto            uint8
+	Src, Dst         netip.Addr
+	SrcPort, DstPort uint16
+}
+
+type ownerInfo struct {
+	path, norm, base string
+}
+
+type ownerNames struct {
+	norm, base string
+}
+
+type natOutKey struct {
+	Proto            uint8
+	Src, Dst         netip.Addr
+	SrcPort, DstPort uint16
+}
+
+type natInKey struct {
+	Proto               uint8
+	Remote              netip.Addr
+	RemotePort, ExtPort uint16
+}
+
+type decisionKey struct {
+	proto   uint8
+	dst     netip.Addr
+	dstPort uint16
+	proc    string
+	vpn     bool
 }
 
 // Router wraps the WinTun device and splits outbound packets between the
@@ -84,14 +122,16 @@ type Router struct {
 	physical   iphlp.Adapter
 	physicalGW netip.Addr
 	endpoints  map[netip.Addr]bool
-	policy     atomic.Pointer[Policy]
+	policy     atomic.Pointer[compiledPolicy]
 	raw        *rawsock.Socket
 	wfp        *wfp.Guard
-	owners     atomic.Value // map[string]string
-	natMu      sync.Mutex
-	natOut     map[string]*natEntry
-	natIn      map[string]*natEntry
+	owners     atomic.Value // map[flowKey]ownerInfo
+	natMu      sync.RWMutex
+	natOut     map[natOutKey]*natEntry
+	natIn      map[natInKey]*natEntry
 	portCursor uint16
+	portUsed   [NATPortEnd - NATPortStart + 1]bool
+	ownerNorm  map[string]ownerNames
 	writeMu    sync.Mutex
 	closed     atomic.Bool
 	wg         sync.WaitGroup
@@ -103,8 +143,11 @@ type Router struct {
 	ingressPackets             atomic.Uint64
 	tracedPackets              atomic.Uint64
 
-	decMu     sync.Mutex
-	decisions []Decision
+	decMu      sync.Mutex
+	decisions  []Decision
+	lastDecKey decisionKey
+	lastDecSec int64
+	hasLastDec bool
 }
 
 // New creates a router around an existing WinTun device.
@@ -162,16 +205,16 @@ func New(inner tun.Device, tunIP netip.Addr, ifaceIndex uint32, endpoints []neti
 		endpoints:  make(map[netip.Addr]bool, len(endpoints)),
 		raw:        raw,
 		wfp:        guard,
-		natOut:     make(map[string]*natEntry),
-		natIn:      make(map[string]*natEntry),
+		natOut:     make(map[natOutKey]*natEntry),
+		natIn:      make(map[natInKey]*natEntry),
 		portCursor: NATPortStart,
 		stop:       make(chan struct{}),
 	}
 	for _, ep := range endpoints {
 		r.endpoints[ep.Unmap()] = true
 	}
-	r.policy.Store(&pol)
-	r.owners.Store(map[string]string{})
+	r.policy.Store(compilePolicy(pol))
+	r.owners.Store(map[flowKey]ownerInfo{})
 	r.refreshOwners()
 	r.wg.Add(2)
 	go r.ownerLoop()
@@ -264,12 +307,12 @@ func (r *Router) ClearRoutes() {
 
 // SetPolicy atomically replaces the active routing policy.
 func (r *Router) SetPolicy(p Policy) {
-	r.policy.Store(&p)
+	r.policy.Store(compilePolicy(p))
 }
 
 // Policy returns the active routing policy.
 func (r *Router) Policy() Policy {
-	return *r.policy.Load()
+	return r.policy.Load().p
 }
 
 // LinkInfo reports interface metrics and whether the WinTun default route wins.
@@ -318,48 +361,62 @@ func protoLabel(p uint8) string {
 	}
 }
 
+// recordDecision logs a routing choice for the GUI. Consecutive packets of the
+// same flow are merged in place (byte count, seconds-resolution timestamp) so
+// the packet path does no formatting, lookups or allocations for them.
 func (r *Router) recordDecision(f packet.Flow, proc string, vpn bool, n int) {
+	dstPort := uint16(0)
+	if f.Proto == packet.ProtoTCP || f.Proto == packet.ProtoUDP {
+		dstPort = f.DstPort
+	}
+	key := decisionKey{proto: f.Proto, dst: f.Dst, dstPort: dstPort, proc: proc, vpn: vpn}
+	now := time.Now()
+	sec := now.Unix()
+	r.decMu.Lock()
+	if r.hasLastDec && r.lastDecKey == key && len(r.decisions) > 0 {
+		last := &r.decisions[len(r.decisions)-1]
+		last.Bytes = n
+		if sec != r.lastDecSec {
+			last.Time = now.Format("15:04:05")
+			r.lastDecSec = sec
+		}
+		r.decMu.Unlock()
+		return
+	}
+	r.decMu.Unlock()
+
 	dest := f.Dst.String()
 	if f.Proto == packet.ProtoTCP || f.Proto == packet.ProtoUDP {
-		dest = fmt.Sprintf("%s:%d", f.Dst, f.DstPort)
+		dest = net.JoinHostPort(f.Dst.String(), strconv.Itoa(int(f.DstPort)))
 	}
 	d := Decision{
-		Time:    time.Now().Format("15:04:05"),
+		Time:    now.Format("15:04:05"),
 		Process: proc,
 		Dest:    dest,
 		Proto:   protoLabel(f.Proto),
-		Country: "",
+		Country: geoip.Lookup(f.Dst),
 		VPN:     vpn,
 		Bytes:   n,
 	}
-	// Only resolve the country when a country rule might use it; geoip lookup
-	// is in-memory and cheap, so always include it for diagnostics.
-	d.Country = geoip.Lookup(f.Dst)
 	r.decMu.Lock()
-	if n := len(r.decisions); n > 0 {
-		last := &r.decisions[n-1]
-		if last.Process == d.Process && last.Dest == d.Dest && last.Proto == d.Proto && last.VPN == d.VPN {
-			last.Time = d.Time
-			last.Bytes = d.Bytes
-			r.decMu.Unlock()
-			return
-		}
-	}
 	if len(r.decisions) >= maxDecisions {
 		copy(r.decisions, r.decisions[1:])
 		r.decisions[maxDecisions-1] = d
 	} else {
 		r.decisions = append(r.decisions, d)
 	}
+	r.lastDecKey = key
+	r.lastDecSec = sec
+	r.hasLastDec = true
 	r.decMu.Unlock()
 }
 
 // Stats returns live counters.
 func (r *Router) Stats() Stats {
-	r.natMu.Lock()
+	r.natMu.RLock()
 	active := len(r.natOut)
-	r.natMu.Unlock()
-	owners, _ := r.owners.Load().(map[string]string)
+	r.natMu.RUnlock()
+	owners, _ := r.owners.Load().(map[flowKey]ownerInfo)
 	hit, miss := geoStats()
 	return Stats{
 		VPNPackets:    r.vpnPackets.Load(),
@@ -431,9 +488,8 @@ func (r *Router) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			return 1, nil
 		}
 		r.ingressPackets.Add(1)
-		proc := r.ownerOf(flow)
-		pol := *r.policy.Load()
-		vpn := pol.Decide(flow.Dst, proc, r.endpoints[flow.Dst])
+		proc, procNorm, procBase := r.ownerOf(flow)
+		vpn := r.policy.Load().decide(flow.Dst, procNorm, procBase, r.endpoints[flow.Dst])
 		if n := r.tracedPackets.Add(1); n <= 40 {
 			diag.Trace("router", fmt.Sprintf("Read pkt#%d src=%s dst=%s proto=%s proc=%q country=%s vpn=%v len=%d",
 				n, flow.Src, flow.Dst, protoLabel(flow.Proto), proc, geoip.Lookup(flow.Dst), vpn, len(pkt)))
@@ -457,27 +513,41 @@ func (r *Router) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	}
 }
 
-func (r *Router) ownerOf(f packet.Flow) string {
-	owners, _ := r.owners.Load().(map[string]string)
-	return owners[r.ownerKey(f)]
+func (r *Router) ownerOf(f packet.Flow) (path, norm, base string) {
+	owners, _ := r.owners.Load().(map[flowKey]ownerInfo)
+	o := owners[ownerKey(f)]
+	return o.path, o.norm, o.base
 }
 
-func (r *Router) ownerKey(f packet.Flow) string {
+func ownerKey(f packet.Flow) flowKey {
 	switch f.Proto {
 	case packet.ProtoTCP:
-		return fmt.Sprintf("tcp:%s:%d:%s:%d", f.Src, f.SrcPort, f.Dst, f.DstPort)
+		return flowKey{Proto: f.Proto, Src: f.Src, Dst: f.Dst, SrcPort: f.SrcPort, DstPort: f.DstPort}
 	case packet.ProtoUDP:
-		return fmt.Sprintf("udp:%s:%d", f.Src, f.SrcPort)
+		return flowKey{Proto: f.Proto, Src: f.Src, SrcPort: f.SrcPort}
 	}
-	return ""
+	return flowKey{Proto: f.Proto}
 }
 
 func (r *Router) refreshOwners() {
-	m, err := iphlp.SocketOwners()
+	raw, err := iphlp.SocketOwners()
 	if err != nil {
 		return
 	}
-	r.owners.Store(m)
+	if r.ownerNorm == nil || len(r.ownerNorm) > 4096 {
+		r.ownerNorm = make(map[string]ownerNames, len(raw))
+	}
+	next := make(map[flowKey]ownerInfo, len(raw))
+	for k, p := range raw {
+		names, ok := r.ownerNorm[p]
+		if !ok {
+			n := normalizePath(p)
+			names = ownerNames{norm: n, base: pathBase(n)}
+			r.ownerNorm[p] = names
+		}
+		next[flowKey{Proto: k.Proto, Src: k.Src, Dst: k.Dst, SrcPort: k.SrcPort, DstPort: k.DstPort}] = ownerInfo{path: p, norm: names.norm, base: names.base}
+	}
+	r.owners.Store(next)
 }
 
 func (r *Router) ownerLoop() {
@@ -502,32 +572,34 @@ func (r *Router) ownerLoop() {
 func (r *Router) allocPort() uint16 {
 	r.natMu.Lock()
 	defer r.natMu.Unlock()
-	for i := 0; i < NATPortEnd-NATPortStart+1; i++ {
+	for range NATPortEnd - NATPortStart + 1 {
 		port := r.portCursor
 		r.portCursor++
 		if r.portCursor >= NATPortEnd {
 			r.portCursor = NATPortStart
 		}
-		used := false
-		for _, e := range r.natIn {
-			if e.extPort == port {
-				used = true
-				break
-			}
-		}
-		if !used {
+		idx := int(port - NATPortStart)
+		if !r.portUsed[idx] {
+			r.portUsed[idx] = true
 			return port
 		}
 	}
 	return 0
 }
 
-func natOutKey(f packet.Flow) string {
-	return fmt.Sprintf("%d:%s:%d:%s:%d", f.Proto, f.Src, f.SrcPort, f.Dst, f.DstPort)
+// releasePortLocked frees a port reserved by allocPort. Caller holds natMu.
+func (r *Router) releasePortLocked(port uint16) {
+	if idx := int(port - NATPortStart); idx >= 0 && idx < len(r.portUsed) {
+		r.portUsed[idx] = false
+	}
 }
 
-func natInKey(proto uint8, remote netip.Addr, remotePort, extPort uint16) string {
-	return fmt.Sprintf("%d:%s:%d:%d", proto, remote, remotePort, extPort)
+func natOutKeyFor(f packet.Flow) natOutKey {
+	return natOutKey{Proto: f.Proto, Src: f.Src, Dst: f.Dst, SrcPort: f.SrcPort, DstPort: f.DstPort}
+}
+
+func natInKeyFor(proto uint8, remote netip.Addr, remotePort, extPort uint16) natInKey {
+	return natInKey{Proto: proto, Remote: remote, RemotePort: remotePort, ExtPort: extPort}
 }
 
 func (r *Router) sendDirect(pkt []byte, f packet.Flow, ihl int) error {
@@ -540,37 +612,37 @@ func (r *Router) sendDirect(pkt []byte, f packet.Flow, ihl int) error {
 	if f.Src == r.physical.IPv4 {
 		return r.raw.Send(pkt, f.Dst)
 	}
-	outKey := natOutKey(f)
-	r.natMu.Lock()
+	outKey := natOutKeyFor(f)
+	now := time.Now().UnixNano()
+	r.natMu.RLock()
 	e, ok := r.natOut[outKey]
 	if ok {
-		e.last = time.Now()
+		e.last.Store(now)
 		ext := e.extPort
-		r.natMu.Unlock()
+		r.natMu.RUnlock()
 		if err := packet.RewriteIPv4SrcNAT(pkt, r.physical.IPv4, ext); err != nil {
 			return err
 		}
 		return r.raw.Send(pkt, f.Dst)
 	}
-	r.natMu.Unlock()
+	r.natMu.RUnlock()
 
-	ext := r.allocPort()
-	if ext == 0 {
+	allocated := r.allocPort()
+	if allocated == 0 {
 		return fmt.Errorf("NAT port pool exhausted")
 	}
+	ext := allocated
 	r.natMu.Lock()
 	// Re-check in case another goroutine created the mapping concurrently.
 	if e, ok = r.natOut[outKey]; ok {
-		e.last = time.Now()
+		e.last.Store(now)
 		ext = e.extPort
+		r.releasePortLocked(allocated)
 	} else {
-		e = &natEntry{
-			srcIP: f.Src, srcPort: f.SrcPort,
-			dstIP: f.Dst, dstPort: f.DstPort,
-			extPort: ext, proto: f.Proto, last: time.Now(),
-		}
+		e = &natEntry{srcIP: f.Src, srcPort: f.SrcPort, dstIP: f.Dst, dstPort: f.DstPort, extPort: ext, proto: f.Proto}
+		e.last.Store(now)
 		r.natOut[outKey] = e
-		r.natIn[natInKey(f.Proto, f.Dst, f.DstPort, ext)] = e
+		r.natIn[natInKeyFor(f.Proto, f.Dst, f.DstPort, ext)] = e
 	}
 	r.natMu.Unlock()
 
@@ -608,17 +680,17 @@ func (r *Router) recvLoop() {
 		default:
 			continue
 		}
-		inKey := natInKey(f.Proto, f.Src, f.SrcPort, extPort)
-		r.natMu.Lock()
+		inKey := natInKeyFor(f.Proto, f.Src, f.SrcPort, extPort)
+		r.natMu.RLock()
 		e, ok := r.natIn[inKey]
 		if !ok {
-			r.natMu.Unlock()
+			r.natMu.RUnlock()
 			continue
 		}
-		e.last = time.Now()
+		e.last.Store(time.Now().UnixNano())
 		origPort = e.srcPort
 		origIP := e.srcIP
-		r.natMu.Unlock()
+		r.natMu.RUnlock()
 
 		if err := packet.RewriteIPv4DstNAT(pkt, origIP, origPort); err != nil {
 			continue
@@ -628,13 +700,14 @@ func (r *Router) recvLoop() {
 }
 
 func (r *Router) expireNAT() {
-	cutoff := time.Now().Add(-natTimeout)
+	cutoff := time.Now().Add(-natTimeout).UnixNano()
 	r.natMu.Lock()
 	defer r.natMu.Unlock()
 	for k, e := range r.natOut {
-		if e.last.Before(cutoff) {
+		if e.last.Load() < cutoff {
 			delete(r.natOut, k)
-			delete(r.natIn, natInKey(e.proto, e.dstIP, e.dstPort, e.extPort))
+			delete(r.natIn, natInKeyFor(e.proto, e.dstIP, e.dstPort, e.extPort))
+			r.releasePortLocked(e.extPort)
 		}
 	}
 }

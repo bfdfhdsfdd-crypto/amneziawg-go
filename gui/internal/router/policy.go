@@ -3,7 +3,6 @@ package router
 
 import (
 	"net/netip"
-	"path/filepath"
 	"strings"
 
 	"github.com/bfdfhdsfdd-crypto/amneziawg-go/gui/internal/geoip"
@@ -72,43 +71,80 @@ func normalizePath(p string) string {
 	return strings.ToLower(strings.TrimSpace(p))
 }
 
-func matchProcess(procPath string, rules []string) bool {
-	if procPath == "" {
+// pathBase returns the last path segment for either Windows or POSIX separators.
+func pathBase(p string) string {
+	if i := strings.LastIndexAny(p, `\/`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+// compiledPolicy holds a Policy with its rules normalised and indexed once,
+// so the per-packet decision path does no allocation and no rule scan for
+// name/path rules.
+type compiledPolicy struct {
+	p            Policy
+	procBases    map[string]struct{} // basename rules
+	procExact    map[string]struct{} // full-path rules
+	procPrefixes []string            // directory prefix rules (end in \)
+	countryRules map[string]struct{}
+}
+
+func compilePolicy(p Policy) *compiledPolicy {
+	c := &compiledPolicy{p: p}
+	if p.ProcessMode != ModeOff {
+		for _, r := range p.ProcessRules {
+			n := normalizePath(r)
+			if n == "" {
+				continue
+			}
+			switch {
+			case strings.HasSuffix(n, `\`):
+				c.procPrefixes = append(c.procPrefixes, n)
+			case strings.ContainsRune(n, '\\'):
+				if c.procExact == nil {
+					c.procExact = make(map[string]struct{})
+				}
+				c.procExact[n] = struct{}{}
+			default:
+				if c.procBases == nil {
+					c.procBases = make(map[string]struct{})
+				}
+				c.procBases[n] = struct{}{}
+			}
+		}
+	}
+	if p.CountryMode != ModeOff {
+		c.countryRules = make(map[string]struct{}, len(p.CountryRules))
+		for _, r := range p.CountryRules {
+			if r = strings.ToUpper(strings.TrimSpace(r)); r != "" {
+				c.countryRules[r] = struct{}{}
+			}
+		}
+	}
+	return c
+}
+
+func (c *compiledPolicy) matchProcess(p, base string) bool {
+	if p == "" {
 		return false
 	}
-	p := normalizePath(procPath)
-	base := filepath.Base(p)
-	for _, r := range rules {
-		rule := normalizePath(r)
-		if rule == "" {
-			continue
-		}
-		if strings.HasSuffix(rule, "\\") {
-			if strings.HasPrefix(p, rule) {
-				return true
-			}
-			continue
-		}
-		if p == rule || base == rule {
+	if _, ok := c.procBases[base]; ok {
+		return true
+	}
+	if _, ok := c.procExact[p]; ok {
+		return true
+	}
+	for _, prefix := range c.procPrefixes {
+		if strings.HasPrefix(p, prefix) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchCountry(code string, rules []string) bool {
-	code = strings.ToUpper(code)
-	for _, r := range rules {
-		if strings.EqualFold(r, code) {
-			return true
-		}
-	}
-	return false
-}
-
-// Decide returns true if the packet to dst from procPath should go through VPN.
-// isVPNServer must be true for the AmneziaWG endpoint address (always direct).
-func (p Policy) Decide(dst netip.Addr, procPath string, isVPNServer bool) bool {
+func (c *compiledPolicy) decide(dst netip.Addr, procNorm, procBase string, isVPNServer bool) bool {
+	p := &c.p
 	if isVPNServer || !dst.IsValid() {
 		return false
 	}
@@ -118,13 +154,12 @@ func (p Policy) Decide(dst netip.Addr, procPath string, isVPNServer bool) bool {
 	}
 	countryVPN := p.DefaultVPN
 	if p.CountryMode != ModeOff {
-		code := geoip.Lookup(dst)
-		hit := matchCountry(code, p.CountryRules)
+		_, hit := c.countryRules[geoip.Lookup(dst)]
 		countryVPN = (p.CountryMode == ModeInclude) == hit
 	}
 	procVPN := p.DefaultVPN
 	if p.ProcessMode != ModeOff {
-		hit := matchProcess(procPath, p.ProcessRules)
+		hit := c.matchProcess(procNorm, procBase)
 		procVPN = (p.ProcessMode == ModeInclude) == hit
 	}
 	if p.ProcessMode == ModeOff {
@@ -143,4 +178,11 @@ func (p Policy) Decide(dst netip.Addr, procPath string, isVPNServer bool) bool {
 		return false
 	}
 	return procVPN
+}
+
+// Decide returns true if the packet to dst from procPath should go through VPN.
+// isVPNServer must be true for the AmneziaWG endpoint address (always direct).
+func (p Policy) Decide(dst netip.Addr, procPath string, isVPNServer bool) bool {
+	norm := normalizePath(procPath)
+	return compilePolicy(p).decide(dst, norm, pathBase(norm), isVPNServer)
 }

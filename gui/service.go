@@ -76,9 +76,10 @@ type ProfileInfo struct {
 
 // ProcessInfo describes an executable available for process split rules.
 type ProcessInfo struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
-	PID  uint32 `json:"pid"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	PID         uint32 `json:"pid"`
+	MemoryBytes uint64 `json:"memoryBytes"` // summed working set of this executable's processes
 }
 
 // ProfileTestResult reports endpoint latency and, when the profile is the
@@ -122,6 +123,8 @@ type AppService struct {
 	lastError string
 	latStop   chan struct{}
 	latencyMs atomic.Int64
+	admin     bool
+	endpoints []string
 }
 
 var presets = []PresetInfo{
@@ -192,6 +195,7 @@ func newAppService(app *application.App) *AppService {
 		s.settings.TestResultsVersion = testResultsVersion
 		_ = s.saveSettings()
 	}
+	s.admin = s.IsAdmin()
 	s.log("info", "AmneziaWG Split 服务已启动")
 	return s
 }
@@ -222,28 +226,35 @@ func (s *AppService) emitStatus() {
 }
 
 // startLatencyMonitor periodically measures RTT to the active peer endpoint.
+// It also resolves and caches the endpoint list for Status, so status ticks
+// never perform DNS lookups.
 func (s *AppService) startLatencyMonitor(cfg *tunnel.Config) {
+	var ip netip.Addr
+	var port uint16
+	var endpoints []string
+	if cfg != nil {
+		eps, ips, err := cfg.ResolveEndpoints()
+		if err == nil {
+			endpoints = eps
+			if len(ips) > 0 {
+				ip = ips[0]
+				if len(eps) > 0 {
+					if host, ps, e := net.SplitHostPort(eps[0]); e == nil && host != "" {
+						if v, e2 := strconv.Atoi(ps); e2 == nil && v > 0 && v < 65536 {
+							port = uint16(v)
+						}
+					}
+				}
+			}
+		}
+	}
 	s.mu.Lock()
 	if s.latStop != nil {
 		close(s.latStop)
 		s.latStop = nil
 	}
 	s.latencyMs.Store(-1)
-	var ip netip.Addr
-	var port uint16
-	if cfg != nil {
-		eps, ips, err := cfg.ResolveEndpoints()
-		if err == nil && len(ips) > 0 {
-			ip = ips[0]
-			if len(eps) > 0 {
-				if host, ps, e := net.SplitHostPort(eps[0]); e == nil && host != "" {
-					if v, e2 := strconv.Atoi(ps); e2 == nil && v > 0 && v < 65536 {
-						port = uint16(v)
-					}
-				}
-			}
-		}
-	}
+	s.endpoints = endpoints
 	stop := make(chan struct{})
 	s.latStop = stop
 	s.mu.Unlock()
@@ -255,7 +266,6 @@ func (s *AppService) startLatencyMonitor(cfg *tunnel.Config) {
 		for {
 			ms := latency.Measure(ip, port)
 			s.latencyMs.Store(int64(ms))
-			s.emitStatus()
 			select {
 			case <-stop:
 				return
@@ -430,27 +440,31 @@ func (s *AppService) RestartAsAdmin() error {
 	return nil
 }
 
-// Status returns the current connection state, policy and counters.
+// Status returns the current connection state, policy and counters. It reads
+// cached admin/endpoint state and queries the session outside s.mu, so a
+// status tick never blocks service operations.
 func (s *AppService) Status() Status {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	sess := s.session
+	cfg := s.cfg
+	started := s.started
+	endpoints := append([]string(nil), s.endpoints...)
 	st := Status{
-		Admin:     s.IsAdmin(),
+		Admin:     s.admin,
 		Profile:   s.settings.Profile,
 		Policy:    s.settings.Policy,
 		LastError: s.lastError,
+		LatencyMs: -1,
 	}
-	if s.session != nil && s.cfg != nil {
+	s.mu.Unlock()
+	if sess != nil && cfg != nil {
 		st.Connected = true
-		st.Interface = s.session.Name
-		st.TunnelIP = s.cfg.TunnelIPv4().String()
-		st.Stats = s.session.Stats()
-		st.Uptime = int64(time.Since(s.started).Seconds())
-		_, ips, _ := s.cfg.ResolveEndpoints()
-		for _, ip := range ips {
-			st.Endpoints = append(st.Endpoints, ip.String())
-		}
-		link := s.session.Router.LinkInfo()
+		st.Interface = sess.Name
+		st.TunnelIP = cfg.TunnelIPv4().String()
+		st.Stats = sess.Stats()
+		st.Uptime = int64(time.Since(started).Seconds())
+		st.Endpoints = endpoints
+		link := sess.Router.LinkInfo()
 		st.InterfaceIndex = link.InterfaceIndex
 		st.InterfaceMetric = link.InterfaceMetric
 		st.PhysicalName = link.PhysicalName
@@ -459,7 +473,7 @@ func (s *AppService) Status() Status {
 		st.PhysicalMetric = link.PhysicalMetric
 		st.DefaultRouteOK = link.DefaultRouteOK
 		st.DefaultRouteEffective = link.DefaultRouteEffective
-		hs, rx, tx := s.session.TunnelStats()
+		hs, rx, tx := sess.TunnelStats()
 		st.HandshakeSec = hs
 		st.RxBytes = rx
 		st.TxBytes = tx
@@ -468,10 +482,8 @@ func (s *AppService) Status() Status {
 		} else {
 			st.HandshakeAge = -1
 		}
-		st.Decisions = s.session.Router.RecentDecisions()
+		st.Decisions = sess.Router.RecentDecisions()
 		st.LatencyMs = int(s.latencyMs.Load())
-	} else {
-		st.LatencyMs = -1
 	}
 	return st
 }
@@ -923,6 +935,7 @@ func (s *AppService) Disconnect() error {
 	s.mu.Lock()
 	sess := s.session
 	s.session = nil
+	s.endpoints = nil
 	s.mu.Unlock()
 	if sess != nil {
 		s.stopLatencyMonitor()
@@ -947,7 +960,7 @@ func (s *AppService) GetProcesses() []ProcessInfo {
 	if err := windows.Process32First(snap, &pe); err != nil {
 		return nil
 	}
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	var out []ProcessInfo
 	for {
 		pid := pe.ProcessID
@@ -955,13 +968,16 @@ func (s *AppService) GetProcesses() []ProcessInfo {
 			path := iphlp.ProcessPath(pid)
 			if path != "" {
 				lower := strings.ToLower(path)
-				if !seen[lower] {
-					seen[lower] = true
+				mem := iphlp.ProcessMemory(pid)
+				if idx, ok := seen[lower]; ok {
+					out[idx].MemoryBytes += mem
+				} else {
 					name := windows.UTF16ToString(pe.ExeFile[:])
 					if name == "" {
 						name = filepath.Base(path)
 					}
-					out = append(out, ProcessInfo{Name: name, Path: path, PID: pid})
+					seen[lower] = len(out)
+					out = append(out, ProcessInfo{Name: name, Path: path, PID: pid, MemoryBytes: mem})
 				}
 			}
 		}
