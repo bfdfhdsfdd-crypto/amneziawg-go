@@ -1307,6 +1307,27 @@ func (s *uiState) configPage() fluidui.Element {
 		return nil
 	}
 
+	exportAll := func() error {
+		dir, err := s.app.Dialog.OpenFile().
+			SetTitle("选择导出目录").
+			CanChooseFiles(false).
+			CanChooseDirectories(true).
+			CanCreateDirectories(true).
+			PromptForSingleSelection()
+		if err != nil {
+			return err
+		}
+		if dir == "" {
+			return nil
+		}
+		names, err := s.svc.ExportAllConfigs(dir)
+		if err != nil {
+			return err
+		}
+		s.toast(fmt.Sprintf("已导出 %d 个配置到 %s", len(names), dir))
+		return nil
+	}
+
 	sortBtn := func(label, key string) fluidui.Element {
 		btn := fluidui.Button(label).Variant(fluidui.Ghost).Small().
 			BindText(fluidui.Computed2(s.sortKey, s.sortAsc, func(k string, asc bool) string {
@@ -1358,6 +1379,7 @@ func (s *uiState) configPage() fluidui.Element {
 			return s.openEditor("")
 		}),
 		fluidui.Button("测速全部").Variant(fluidui.Outline).Small().Do(testAll),
+		fluidui.Button("导出全部…").Variant(fluidui.Outline).Small().BindEnabled(hasProfiles).Do(exportAll),
 	).Gap(8).Align(fluidui.AlignCenter)
 
 	return fluidui.FlexColumn(

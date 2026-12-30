@@ -762,6 +762,21 @@ func (s *AppService) ExportConfigFile(name, path string) error {
 	return os.WriteFile(path, b, 0600)
 }
 
+// ExportAllConfigs writes every saved profile into dir as <name>.conf and
+// returns the names that were exported.
+func (s *AppService) ExportAllConfigs(dir string) ([]string, error) {
+	profiles := s.ListProfiles()
+	exported := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		dst := filepath.Join(dir, p.Name+".conf")
+		if err := s.ExportConfigFile(p.Name, dst); err != nil {
+			return exported, fmt.Errorf("导出 %s 失败: %w", p.Name, err)
+		}
+		exported = append(exported, p.Name)
+	}
+	return exported, nil
+}
+
 // DeleteProfile removes a saved profile.
 func (s *AppService) DeleteProfile(name string) error {
 	s.mu.Lock()

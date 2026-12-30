@@ -254,3 +254,44 @@ func TestImportConfigFileDeduplicates(t *testing.T) {
 		t.Fatalf("imported name = %q", name2)
 	}
 }
+
+func TestExportAllConfigs(t *testing.T) {
+	s := &AppService{}
+	write := func(name, content string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	second := strings.Replace(testConf, "Jc = 4", "Jc = 6", 1)
+	nameA, err := s.ImportConfigFromFile(write("export-a.conf", testConf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DeleteProfile(nameA)
+	nameB, err := s.ImportConfigFromFile(write("export-b.conf", second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DeleteProfile(nameB)
+
+	out := t.TempDir()
+	names, err := s.ExportAllConfigs(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) < 2 {
+		t.Fatalf("exported names = %v", names)
+	}
+	for name, want := range map[string]string{"export-a": testConf, "export-b": second} {
+		b, err := os.ReadFile(filepath.Join(out, name+".conf"))
+		if err != nil {
+			t.Fatalf("missing exported %s: %v", name, err)
+		}
+		if string(b) != want {
+			t.Fatalf("exported %s content mismatch", name)
+		}
+	}
+}
